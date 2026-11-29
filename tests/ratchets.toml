@@ -1,6 +1,6 @@
 # Declarative quality ratchet manifest.
 lint_roots = ["src", "tests", "fuzz/fuzz_targets"]
-suppressions = 38
+suppressions = 39
 check_baseline_lints = true
 
 [rust_pinned]

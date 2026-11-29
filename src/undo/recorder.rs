@@ -75,6 +75,7 @@ impl Recorder {
         recorder
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }

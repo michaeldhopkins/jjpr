@@ -88,7 +88,7 @@ fn sha_at(v: &serde_json::Value, pointer: &str) -> Result<String> {
 }
 
 pub(super) mod github {
-    use super::*;
+    use super::{Context, ForgeClient, PrState, PullRequest, Result, branch_path, found, sha_at};
 
     pub fn state(v: &serde_json::Value) -> PrState {
         PrState {
@@ -170,7 +170,10 @@ pub(super) mod github {
 }
 
 pub(super) mod gitlab {
-    use super::*;
+    use super::{
+        Context, ForgeClient, GITLAB_DRAFT, PrState, PullRequest, Result, found, retitle, sha_at,
+        url_encode,
+    };
 
     /// An MR: owner, repo and iid.
     pub type Mr<'a> = (&'a str, &'a str, u64);
@@ -273,7 +276,10 @@ pub(super) mod gitlab {
 }
 
 pub(super) mod forgejo {
-    use super::*;
+    use super::{
+        Context, FORGEJO_DRAFT, ForgeClient, PrState, PullRequest, Result, branch_path, found,
+        retitle, sha_at,
+    };
 
     pub fn get_pr(
         c: &ForgeClient,

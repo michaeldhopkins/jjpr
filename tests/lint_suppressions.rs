@@ -1,6 +1,7 @@
-// @template-sha256: 558f4df0296f9f9deb308ce4a43221acdf0194ff28bfaab95169e6a609a54641
+// @template-sha256: cff026cabbd4ef2f4ab065c92756831a5d185467a94096c21e4ccaac5f7d36a7
 //! Lint-suppression and baseline quality ratchet.
 //! Per-repo configuration lives in `tests/ratchets.toml`.
+//! Needs `toml` in the project's `[dev-dependencies]` (it parses `clippy.toml`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -328,6 +329,9 @@ fn baseline_verdicts(levels: &BTreeMap<String, String>) -> Vec<String> {
         ("bool_to_int_with_if", "warn"),
         ("cognitive_complexity", "warn"),
         ("too_many_lines", "warn"),
+        ("wildcard_imports", "deny"),
+        ("dbg_macro", "deny"),
+        ("disallowed_methods", "deny"),
     ];
     let mut failures: Vec<String> = required
         .iter()
@@ -340,6 +344,20 @@ fn baseline_verdicts(levels: &BTreeMap<String, String>) -> Vec<String> {
         failures.push("Cargo.toml [lints] must set `unsafe_code = \"forbid\"` or `undocumented_unsafe_blocks = \"deny\"`".to_string());
     }
     failures
+}
+
+#[rustfmt::skip]
+fn disallowed_methods_verdicts(table: &toml::Table) -> Vec<String> {
+    let banned: Vec<&str> = table
+        .get("disallowed-methods")
+        .and_then(|v| v.as_array())
+        .map(|items| items.iter().filter_map(|i| i.get("path")?.as_str()).collect())
+        .unwrap_or_default();
+    ["std::panic::catch_unwind", "std::sync::PoisonError::into_inner"]
+        .into_iter()
+        .filter(|path| !banned.contains(path))
+        .map(|path| format!("clippy.toml `disallowed-methods` must list `{path}`"))
+        .collect()
 }
 
 #[rustfmt::skip]
@@ -438,20 +456,17 @@ fn clippy_thresholds_and_baseline_lints_hold() {
         ];
         let switches = ["allow-unwrap-in-tests", "allow-expect-in-tests", "allow-dbg-in-tests"];
         let mut seen = BTreeMap::new();
-        for raw in clippy_toml.lines() {
-            let line = raw.split('#').next().unwrap_or("").trim();
-            if line.is_empty() {
-                continue;
-            }
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            let (key, val) = (k.trim(), v.trim());
+        // Parsed as TOML: `disallowed-methods` is a multi-line array, a list and not a
+        // threshold, so only integer keys are checked as thresholds.
+        let table: toml::Table = clippy_toml.parse().unwrap_or_else(|e| panic!("clippy.toml: {e}"));
+        for (key, value) in &table {
+            let key = key.as_str();
             if switches.contains(&key) {
                 continue;
             }
-            let parsed: i64 =
-                val.parse().unwrap_or_else(|_| panic!("non-integer clippy.toml key {key} = {val}"));
+            let Some(parsed) = value.as_integer() else {
+                continue;
+            };
             seen.insert(key.to_string(), parsed);
             let Some(&(_, default_val)) = defaults.iter().find(|&&(dk, _)| dk == key) else {
                 panic!("unknown clippy.toml threshold `{key}`");
@@ -474,6 +489,14 @@ fn clippy_thresholds_and_baseline_lints_hold() {
             assert!(
                 seen.contains_key(key),
                 "`{key}` is pinned in tests/ratchets.toml but not set in clippy.toml"
+            );
+        }
+        if cfg.check_baseline_lints {
+            let failures = disallowed_methods_verdicts(&table);
+            assert!(
+                failures.is_empty(),
+                "Baseline clippy.toml check failed:\n  {}",
+                failures.join("\n  ")
             );
         }
     }
@@ -501,9 +524,25 @@ fn suppressions_and_baseline_verdicts_ratchet_correctly() {
     assert!(suppression_verdict(3, 2).is_some_and(|m| m.contains("grew from 2 to 3")));
     assert!(suppression_verdict(1, 2).is_some_and(|m| m.contains("lower `suppressions = 1`")));
     let weak = parse_cargo_lints("[lints.clippy]\nunwrap_used = \"warn\"\n");
-    assert!(
-        baseline_verdicts(&weak)
-            .iter()
-            .any(|m| m.contains("`unwrap_used` must be at least \"deny\""))
+    let verdicts = baseline_verdicts(&weak);
+    for lint in ["unwrap_used", "wildcard_imports", "dbg_macro", "disallowed_methods"] {
+        assert!(verdicts.iter().any(|m| m.contains(&format!("`{lint}` must be at least \"deny\""))));
+    }
+    let partial: toml::Table =
+        "disallowed-methods = [{ path = \"std::panic::catch_unwind\" }]\n"
+            .parse()
+            .expect("parse partial clippy.toml");
+    assert_eq!(
+        disallowed_methods_verdicts(&partial),
+        vec!["clippy.toml `disallowed-methods` must list `std::sync::PoisonError::into_inner`"]
     );
+    let complete: toml::Table = concat!(
+        "disallowed-methods = [\n",
+        "    { path = \"std::panic::catch_unwind\", reason = \"a hidden panic\" },\n",
+        "    { path = \"std::sync::PoisonError::into_inner\", reason = \"a poisoned lock\" },\n",
+        "]\n",
+    )
+    .parse()
+    .expect("parse complete clippy.toml");
+    assert!(disallowed_methods_verdicts(&complete).is_empty());
 }

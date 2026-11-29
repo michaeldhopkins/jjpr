@@ -71,6 +71,8 @@ extend_with_drain = "deny"
 # Baseline lints: tests/lint_suppressions.rs fails when one goes missing or is weakened
 unwrap_used = "deny"
 dbg_macro = "deny"
+wildcard_imports = "deny"
+disallowed_methods = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [package.metadata.binstall]
