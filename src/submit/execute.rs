@@ -1593,6 +1593,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn comment_nav_has_existing_only_when_a_stack_comment_exists() {
+        use crate::forge::comment::{CommentNav, StackNav};
+        let pr = open_pr(10, "auth", None);
+
+        let without = CommentScenarioForge::new(vec![], HashMap::new());
+        assert!(!CommentNav.has_existing(&without, "o", "r", &pr).unwrap());
+
+        let with = CommentScenarioForge::new(
+            vec![stack_comment(99, &[("auth", 10), ("profile", 11)])],
+            HashMap::new(),
+        );
+        assert!(CommentNav.has_existing(&with, "o", "r", &pr).unwrap());
+    }
+
     /// A reported case: two PRs were stacked, then rebased to
     /// be independent, and each re-submitted alone. The other PR is still
     /// open, so it is not history. The comment must go, not claim the
