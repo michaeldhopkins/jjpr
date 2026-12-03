@@ -48,8 +48,9 @@ jobs:
         with:
           components: rust-src
 
-      # The build dominates this job's wall clock — nightly + sanitizer + instrumented
-      # std runs to minutes and dwarfs the replay itself — so caching it is what makes a
+      # The build dominates this job's wall clock — nightly + sanitizer (std is not
+      # instrumented unless --build-std or --careful is passed; 0.13.x project.rs)
+      # runs to minutes and dwarfs the replay itself — so caching it is what makes a
       # per-push gate tolerable.
       - uses: Swatinem/rust-cache@v2
         with:

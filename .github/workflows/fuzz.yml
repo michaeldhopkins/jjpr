@@ -47,7 +47,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # nightly + rust-src: cargo-fuzz builds std with the sanitizer instrumented.
+      # nightly + rust-src: cargo-fuzz does not instrument std unless --build-std or --careful is passed (0.13.x project.rs).
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src
