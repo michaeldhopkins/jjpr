@@ -47,10 +47,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # nightly + rust-src: cargo-fuzz does not instrument std unless --build-std or --careful is passed (0.13.x project.rs).
+      # nightly for -Zsanitizer; --build-std stays off (docs/agents/fuzzing-ci.md),
+      # so rust-src is not needed.
       - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rust-src
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -196,7 +195,7 @@ jobs:
       # is absent from the nightly sysroot.
       - uses: dtolnay/rust-toolchain@nightly
         with:
-          components: rust-src, llvm-tools-preview
+          components: llvm-tools-preview
 
       - uses: Swatinem/rust-cache@v2
         with:

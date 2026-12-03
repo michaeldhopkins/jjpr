@@ -13,7 +13,7 @@ on stable.
 ## One-time setup
 
 ```sh
-rustup toolchain install nightly --component rust-src
+rustup toolchain install nightly
 cargo install cargo-fuzz
 ```
 
@@ -48,6 +48,9 @@ every push:
 ```sh
 cargo +nightly fuzz run jj_output -- -runs=0 fuzz/corpus/jj_output
 ```
+
+`cargo +nightly fuzz build` does not pass `--build-std` (measured 2026-12-03;
+see `docs/agents/fuzzing-ci.md`), so `rust-src` is not needed.
 
 ## Targets
 

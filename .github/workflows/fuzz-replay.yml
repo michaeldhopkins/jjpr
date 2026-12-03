@@ -45,13 +45,11 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rust-src
 
-      # The build dominates this job's wall clock — nightly + sanitizer (std is not
-      # instrumented unless --build-std or --careful is passed; 0.13.x project.rs)
-      # runs to minutes and dwarfs the replay itself — so caching it is what makes a
-      # per-push gate tolerable.
+      # The build dominates this job's wall clock — nightly + sanitizer (`--build-std`
+      # stays off, so rust-src is not needed; see docs/agents/fuzzing-ci.md) runs to
+      # minutes and dwarfs the replay itself — so caching it is what makes a per-push
+      # gate tolerable.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
