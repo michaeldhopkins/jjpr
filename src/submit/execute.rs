@@ -1608,6 +1608,47 @@ mod tests {
         assert!(CommentNav.has_existing(&with, "o", "r", &pr).unwrap());
     }
 
+    #[test]
+    fn description_nav_has_existing_only_when_a_nav_section_exists() {
+        use crate::forge::comment::{DescriptionNav, StackNav};
+        let forge = CommentScenarioForge::new(vec![], HashMap::new());
+
+        assert!(
+            !DescriptionNav
+                .has_existing(&forge, "o", "r", &open_pr(10, "auth", None))
+                .unwrap()
+        );
+        assert!(
+            !DescriptionNav
+                .has_existing(
+                    &forge,
+                    "o",
+                    "r",
+                    &open_pr(10, "auth", Some("Plain PR description."))
+                )
+                .unwrap()
+        );
+
+        let nav = comment::generate_comment_body(
+            &[
+                comment::StackEntry {
+                    is_current: true,
+                    ..nav_entry("auth", 10, false)
+                },
+                nav_entry("profile", 11, false),
+            ],
+            &[],
+        );
+        let body = format!(
+            "Plain PR description.\n\n<!-- jjpr:stack-nav -->\n{nav}<!-- /jjpr:stack-nav -->\n"
+        );
+        assert!(
+            DescriptionNav
+                .has_existing(&forge, "o", "r", &open_pr(10, "auth", Some(&body)))
+                .unwrap()
+        );
+    }
+
     /// A reported case: two PRs were stacked, then rebased to
     /// be independent, and each re-submitted alone. The other PR is still
     /// open, so it is not history. The comment must go, not claim the
