@@ -403,9 +403,9 @@ fn truncate_body(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
     } else {
-        // Walk backwards from max to find a char boundary
+        // Walk backwards from max to find a char boundary; byte 0 is always one.
         let mut boundary = max;
-        while boundary > 0 && !s.is_char_boundary(boundary) {
+        while !s.is_char_boundary(boundary) {
             boundary -= 1;
         }
         format!("{}…", &s[..boundary])

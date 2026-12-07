@@ -214,7 +214,7 @@ pub trait Forge: Send + Sync {
     /// your own commits authored under a different email (another machine).
     /// Defaults to empty so stubs and unsupported forges need no override.
     fn get_authenticated_emails(&self) -> Result<Vec<String>> {
-        Ok(Vec::new())
+        Ok(vec![])
     }
 
     fn find_merged_pr(&self, owner: &str, repo: &str, head: &str) -> Result<Option<PullRequest>>;
@@ -224,7 +224,7 @@ pub trait Forge: Send + Sync {
     /// find a merged base whose bookmark is already gone (see [`merged`]).
     /// Defaults to none, so stubs need no override.
     fn list_recently_merged_prs(&self, _owner: &str, _repo: &str) -> Result<Vec<PullRequest>> {
-        Ok(Vec::new())
+        Ok(vec![])
     }
 
     fn merge_pr(&self, owner: &str, repo: &str, number: u64, method: MergeMethod) -> Result<()>;

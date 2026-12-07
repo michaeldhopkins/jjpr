@@ -148,13 +148,7 @@ fn parse_pipeline_status(pipeline: Option<&serde_json::Value>) -> ChecksStatus {
     match latest["status"].as_str().unwrap_or("unknown") {
         "success" => ChecksStatus::Pass,
         "failed" | "canceled" => ChecksStatus::Fail,
-        "created"
-        | "waiting_for_resource"
-        | "preparing"
-        | "pending"
-        | "running"
-        | "manual"
-        | "scheduled" => ChecksStatus::Pending,
+        // Covers created, waiting_for_resource, preparing, pending, running, manual, scheduled, and unknown.
         _ => ChecksStatus::Pending,
     }
 }

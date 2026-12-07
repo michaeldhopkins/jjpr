@@ -123,14 +123,14 @@ where
         where
             E: de::Error,
         {
-            Ok(Vec::new())
+            Ok(vec![])
         }
 
         fn visit_unit<E>(self) -> Result<Vec<String>, E>
         where
             E: de::Error,
         {
-            Ok(Vec::new())
+            Ok(vec![])
         }
     }
 

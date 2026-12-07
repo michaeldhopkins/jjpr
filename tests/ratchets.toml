@@ -5,7 +5,7 @@ check_baseline_lints = true
 
 [rust_pinned]
 "src/forge/github.rs" = 674
-"src/forge/gitlab.rs" = 439
+"src/forge/gitlab.rs" = 433
 "src/forge/http.rs" = 446
 "src/forge/types.rs" = 409
 "src/main.rs" = 1523

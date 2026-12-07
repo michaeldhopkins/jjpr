@@ -34,9 +34,9 @@ fn parse_combined_status(combined: &serde_json::Value) -> ChecksStatus {
     for s in statuses {
         match s["status"].as_str() {
             Some("success") => {}
-            Some("pending") => has_pending = true,
             Some("error") | Some("failure") => has_failure = true,
             Some("warning") => {}
+            // Covers "pending" and any unknown status.
             _ => has_pending = true,
         }
     }
