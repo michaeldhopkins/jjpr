@@ -803,4 +803,183 @@ mod tests {
         assert_eq!(http.path, "things/7");
         assert!(http.body.contains("admin rights"), "{}", http.body);
     }
+
+    #[test]
+    fn request_with_body_methods_and_empty_or_204_responses() {
+        let server = StubServer::start(vec![
+            route("POST", "/items", 201, r#"{"id":1}"#),
+            route("PATCH", "/items/1", 200, r#"{"id":1,"ok":true}"#),
+            route("PUT", "/items/1", 204, ""),
+            route("DELETE", "/items/1", 200, ""),
+        ]);
+        let client = stub_client(&server);
+
+        assert_eq!(
+            client.post("items", &serde_json::json!({"a": 1})).unwrap()["id"],
+            1
+        );
+        assert_eq!(
+            client
+                .patch("items/1", &serde_json::json!({"a": 2}))
+                .unwrap()["ok"],
+            true
+        );
+        assert_eq!(
+            client.put("items/1", &serde_json::json!({"a": 3})).unwrap(),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            client
+                .delete_with_body("items/1", &serde_json::json!({"who": ["a"]}))
+                .unwrap(),
+            serde_json::Value::Null
+        );
+        assert!(
+            client
+                .request_with_body("HEAD", "items", &serde_json::json!({}))
+                .is_err()
+        );
+
+        assert_eq!(
+            server.request_lines(),
+            vec![
+                "POST /items",
+                "PATCH /items/1",
+                "PUT /items/1",
+                "DELETE /items/1",
+            ]
+        );
+    }
+
+    #[test]
+    fn get_paginated_link_and_envelope_follow_next_links() {
+        use crate::forge::test_server::route_with_headers;
+        let server = StubServer::start(vec![]);
+        let base = server.base_url().to_string();
+        drop(server);
+
+        // Use a dedicated server so we know its port for the Link header URL.
+        let listener_server = StubServer::start(vec![]);
+        let port_url = listener_server.base_url().to_string();
+        drop(listener_server);
+        let _ = (base, port_url);
+
+        // Build a server where page 1 returns a relative/same-origin Link? `full_url` requires
+        // `http://` or `https://` for same_origin, so start two routes where page 2 is queried
+        // by starting the server first? StubServer takes routes up front. Instead, test
+        // single-page Link/envelope and page-number pagination, plus check `route_with_headers`?
+        // Actually `get_paginated_link` accepts `full_url`, which treats non-http(s) as relative!
+        // `extract_next_link` returns whatever is inside `<...>`, e.g. `</list?page=2>; rel="next"`.
+        let server = StubServer::start(vec![
+            route_with_headers(
+                "GET",
+                "/list",
+                200,
+                "[1,2]",
+                &[("Link", r#"</list?page=2>; rel="next""#)],
+            ),
+            route("GET", "/list?page=2", 200, "[3]"),
+            route_with_headers(
+                "GET",
+                "/env",
+                200,
+                r#"{"items":[10]}"#,
+                &[("Link", r#"</env?page=2>; rel="next""#)],
+            ),
+            route("GET", "/env?page=2", 200, r#"{"items":[20,30]}"#),
+        ]);
+        let client = stub_client(&server);
+        assert_eq!(
+            client.get_paginated("list").unwrap(),
+            vec![
+                serde_json::json!(1),
+                serde_json::json!(2),
+                serde_json::json!(3)
+            ]
+        );
+        assert_eq!(
+            client.get_paginated_envelope("env", "items").unwrap(),
+            vec![
+                serde_json::json!(10),
+                serde_json::json!(20),
+                serde_json::json!(30)
+            ]
+        );
+    }
+
+    #[test]
+    fn get_paginated_page_handles_full_partial_and_empty_pages() {
+        let server = StubServer::start(vec![
+            route("GET", "/p?page=1&limit=2", 200, "[1,2]"),
+            route("GET", "/p?page=2&limit=2", 200, "[3]"),
+            route("GET", "/q?k=1&page=1&limit=2", 200, "[10,20]"),
+            route("GET", "/q?k=1&page=2&limit=2", 200, "[]"),
+        ]);
+        let client = ForgeClient::new(
+            server.base_url(),
+            "tok".to_string(),
+            AuthScheme::Token,
+            PaginationStyle::PageNumber { limit: 2 },
+        );
+
+        assert_eq!(
+            client.get_paginated("p").unwrap(),
+            vec![
+                serde_json::json!(1),
+                serde_json::json!(2),
+                serde_json::json!(3)
+            ]
+        );
+        assert_eq!(
+            client.get_paginated("q?k=1").unwrap(),
+            vec![serde_json::json!(10), serde_json::json!(20)]
+        );
+        assert_eq!(
+            server.request_lines(),
+            vec![
+                "GET /p?page=1&limit=2",
+                "GET /p?page=2&limit=2",
+                "GET /q?k=1&page=1&limit=2",
+                "GET /q?k=1&page=2&limit=2",
+            ]
+        );
+    }
+
+    #[test]
+    fn graphql_checks_errors_and_data_fields() {
+        let server = StubServer::start(vec![
+            route("POST", "/g_ok", 200, r#"{"data":{"x":1},"errors":[]}"#),
+            route(
+                "POST",
+                "/g_err",
+                200,
+                r#"{"data":{"x":1},"errors":[{"type":"FORBIDDEN","message":"denied"}]}"#,
+            ),
+            route("POST", "/g_empty", 200, r#"{}"#),
+        ]);
+        let client = stub_client(&server);
+
+        assert_eq!(
+            client.graphql("g_ok", "q", &serde_json::json!({})).unwrap(),
+            serde_json::json!({"x": 1})
+        );
+        let err = client
+            .graphql("g_err", "q", &serde_json::json!({}))
+            .unwrap_err();
+        assert!(err.to_string().contains("FORBIDDEN"), "{err}");
+        assert!(
+            client
+                .graphql("g_empty", "q", &serde_json::json!({}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn truncate_body_respects_char_boundaries() {
+        let s = "aéé";
+        assert_eq!(truncate_body(s, 5), "aéé");
+        // Byte 2 is inside the first 'é' (bytes 1..3), so boundary backs up to 1.
+        assert_eq!(truncate_body(s, 2), "a…");
+        assert_eq!(truncate_body("é", 1), "…");
+    }
 }

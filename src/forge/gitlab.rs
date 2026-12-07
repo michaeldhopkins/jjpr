@@ -1028,4 +1028,272 @@ mod tests {
         assert_eq!(prs[0].base.ref_name, "main");
         assert_eq!(server.request_lines(), vec![format!("GET {path}")]);
     }
+
+    fn only_request(server: &StubServer) -> (String, serde_json::Value) {
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 1, "{reqs:?}");
+        let body = serde_json::from_str(&reqs[0].body).unwrap_or(serde_json::Value::Null);
+        (format!("{} {}", reqs[0].method, reqs[0].target), body)
+    }
+
+    #[test]
+    fn list_open_prs_fetches_opened_merge_requests() {
+        let path = "/projects/o%2Fr/merge_requests?state=opened&per_page=100";
+        let body = format!("[{GITLAB_MR_RESPONSE}]");
+        let server = StubServer::start(vec![route("GET", path, 200, &body)]);
+
+        let prs = stub_forge(&server)
+            .list_open_prs("o", "r")
+            .expect("open mrs");
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0].number, 42);
+        assert_eq!(prs[0].head.ref_name, "auth");
+        assert_eq!(server.request_lines(), vec![format!("GET {path}")]);
+    }
+
+    #[test]
+    fn create_pr_posts_merge_request_with_optional_draft() {
+        let path = "/projects/o%2Fr/merge_requests";
+        let server = StubServer::start(vec![route("POST", path, 201, GITLAB_MR_RESPONSE)]);
+
+        let pr = stub_forge(&server)
+            .create_pr("o", "r", "Title", "Body", "auth", "main", true)
+            .expect("created");
+        assert_eq!(pr.number, 42);
+        assert_eq!(
+            only_request(&server),
+            (
+                format!("POST {path}"),
+                serde_json::json!({
+                    "title": "Title",
+                    "source_branch": "auth",
+                    "target_branch": "main",
+                    "description": "Body",
+                    "draft": true,
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn update_pr_base_and_body_put_to_merge_request() {
+        let server = StubServer::start(vec![route("PUT", MR_7, 200, "{}")]);
+        let forge = stub_forge(&server);
+
+        forge
+            .update_pr_base("o", "r", 7, "develop")
+            .expect("base updated");
+        forge
+            .update_pr_body("o", "r", 7, "new description")
+            .expect("body updated");
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].method, "PUT");
+        assert_eq!(reqs[0].target, MR_7);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reqs[0].body).unwrap(),
+            serde_json::json!({ "target_branch": "develop" })
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reqs[1].body).unwrap(),
+            serde_json::json!({ "description": "new description" })
+        );
+    }
+
+    #[test]
+    fn request_reviewers_resolves_members_and_external_users() {
+        let members_path = "/projects/o%2Fr/members/all?per_page=100";
+        let server = StubServer::start(vec![
+            route(
+                "GET",
+                members_path,
+                200,
+                r#"[{"id":11,"username":"alice"}]"#,
+            ),
+            route(
+                "GET",
+                "/users?username=bob",
+                200,
+                r#"[{"id":12,"username":"bob"}]"#,
+            ),
+            route("GET", "/users?username=missing", 200, "[]"),
+            route("PUT", MR_7, 200, "{}"),
+        ]);
+        let forge = stub_forge(&server);
+
+        forge
+            .request_reviewers("o", "r", 7, &[])
+            .expect("empty is a no-op");
+        assert!(server.requests().is_empty());
+
+        forge
+            .request_reviewers("o", "r", 7, &["alice".to_string(), "bob".to_string()])
+            .expect("assigned");
+        let put = server.requests().into_iter().last().expect("put");
+        assert_eq!(put.method, "PUT");
+        assert_eq!(put.target, MR_7);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&put.body).unwrap(),
+            serde_json::json!({ "reviewer_ids": [11, 12] })
+        );
+
+        let err = forge
+            .request_reviewers("o", "r", 7, &["missing".to_string()])
+            .expect_err("unknown user fails");
+        assert!(err.to_string().contains("not found on GitLab"), "{err}");
+    }
+
+    #[test]
+    fn list_and_create_comments_use_mr_notes_endpoint() {
+        let notes_path = "/projects/o%2Fr/merge_requests/7/notes?per_page=100";
+        let create_path = "/projects/o%2Fr/merge_requests/7/notes";
+        let server = StubServer::start(vec![
+            route(
+                "GET",
+                notes_path,
+                200,
+                r#"[{"id":1,"body":"sys","system":true},{"id":2,"body":"real","system":false}]"#,
+            ),
+            route("POST", create_path, 201, r#"{"id":9,"body":"new note"}"#),
+        ]);
+        let forge = stub_forge(&server);
+
+        let notes = forge.list_comments("o", "r", 7).expect("notes");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, 2);
+        assert_eq!(notes[0].body.as_deref(), Some("real"));
+
+        let created = forge
+            .create_comment("o", "r", 7, "new note")
+            .expect("created");
+        assert_eq!(created.id, 9);
+        assert_eq!(created.body.as_deref(), Some("new note"));
+    }
+
+    #[test]
+    fn get_authenticated_user_reads_username() {
+        let server = StubServer::start(vec![route("GET", "/user", 200, r#"{"username":"dana"}"#)]);
+        assert_eq!(
+            stub_forge(&server).get_authenticated_user().unwrap(),
+            "dana"
+        );
+        assert_eq!(server.request_lines(), vec!["GET /user"]);
+    }
+
+    #[test]
+    fn base_dismisses_stale_approvals_reads_project_approvals() {
+        let path = "/projects/o%2Fr/approvals";
+        let server = StubServer::start(vec![
+            route("GET", path, 200, r#"{"reset_approvals_on_push":true}"#),
+            route("GET", path, 200, r#"{"reset_approvals_on_push":false}"#),
+            route("GET", path, 403, "{}"),
+        ]);
+        let forge = stub_forge(&server);
+
+        assert_eq!(
+            forge
+                .base_dismisses_stale_approvals("o", "r", "main")
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            forge
+                .base_dismisses_stale_approvals("o", "r", "main")
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            forge
+                .base_dismisses_stale_approvals("o", "r", "main")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn find_merged_pr_queries_merged_mrs_for_branch() {
+        let path = "/projects/o%2Fr/merge_requests?source_branch=feat%2Fx&state=merged";
+        let server = StubServer::start(vec![
+            route(
+                "GET",
+                path,
+                200,
+                r#"[{"iid":12,"source_branch":"feat/x","target_branch":"main"}]"#,
+            ),
+            route("GET", path, 200, "[]"),
+        ]);
+        let forge = stub_forge(&server);
+
+        let found = forge.find_merged_pr("o", "r", "feat/x").unwrap().unwrap();
+        assert_eq!(found.number, 12);
+        assert!(forge.find_merged_pr("o", "r", "feat/x").unwrap().is_none());
+    }
+
+    #[test]
+    fn merge_pr_sends_method_specific_requests() {
+        let merge_path = format!("{MR_7}/merge");
+        let rebase_path = format!("{MR_7}/rebase");
+        let server = StubServer::start(vec![
+            route("PUT", &merge_path, 200, "{}"),
+            route("PUT", &rebase_path, 200, "{}"),
+        ]);
+        let forge = stub_forge(&server);
+
+        forge.merge_pr("o", "r", 7, MergeMethod::Squash).unwrap();
+        forge.merge_pr("o", "r", 7, MergeMethod::Merge).unwrap();
+        forge.merge_pr("o", "r", 7, MergeMethod::Rebase).unwrap();
+
+        let reqs: Vec<(String, serde_json::Value)> = server
+            .requests()
+            .into_iter()
+            .map(|r| {
+                (
+                    format!("{} {}", r.method, r.target),
+                    serde_json::from_str(&r.body).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            reqs,
+            vec![
+                (
+                    format!("PUT {merge_path}"),
+                    serde_json::json!({ "squash": true })
+                ),
+                (
+                    format!("PUT {merge_path}"),
+                    serde_json::json!({ "squash": false })
+                ),
+                (format!("PUT {rebase_path}"), serde_json::json!({})),
+                (
+                    format!("PUT {merge_path}"),
+                    serde_json::json!({ "squash": false })
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn get_pr_checks_status_and_mergeability_query_gitlab_endpoints() {
+        let pipe_path = "/projects/o%2Fr/pipelines?ref=feat&per_page=1&order_by=id&sort=desc";
+        let server = StubServer::start(vec![
+            route("GET", pipe_path, 200, r#"[{"status":"success"}]"#),
+            route(
+                "GET",
+                MR_7,
+                200,
+                r#"{"iid":7,"detailed_merge_status":"mergeable"}"#,
+            ),
+        ]);
+        let forge = stub_forge(&server);
+
+        assert_eq!(
+            forge.get_pr_checks_status("o", "r", "feat").unwrap(),
+            ChecksStatus::Pass
+        );
+        let mergeability = forge.get_pr_mergeability("o", "r", 7).unwrap();
+        assert_eq!(mergeability.mergeable, Some(true));
+        assert_eq!(mergeability.mergeable_state, "mergeable");
+    }
 }

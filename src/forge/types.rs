@@ -407,3 +407,50 @@ pub struct PrStatusBundle {
     pub checks: Option<ChecksStatus>,
     pub reviews: Option<ReviewSummary>,
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoneDeserializer;
+
+    impl<'de> serde::Deserializer<'de> for NoneDeserializer {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+        where
+            V: Visitor<'de>,
+        {
+            visitor.visit_none()
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
+    }
+
+    #[test]
+    fn reviewer_scope_displays_as_lowercase() {
+        assert_eq!(ReviewerScope::Bottom.to_string(), "bottom");
+        assert_eq!(ReviewerScope::Leaf.to_string(), "leaf");
+        assert_eq!(ReviewerScope::All.to_string(), "all");
+    }
+
+    #[test]
+    fn reviewer_visitor_reports_expected_type_and_handles_none() {
+        let err = serde_json::from_str::<PullRequest>(
+            r#"{"number":1,"html_url":"u","title":"t","base":{"ref":"m"},"head":{"ref":"h"},"requested_reviewers":"bad"}"#,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("an array of user objects with login or username fields, or null"),
+            "{err}"
+        );
+
+        let logins =
+            deserialize_reviewer_logins(NoneDeserializer).expect("none visitor returns empty");
+        assert!(logins.is_empty());
+    }
+}

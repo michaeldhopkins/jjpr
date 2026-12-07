@@ -437,5 +437,235 @@ mod tests {
         assert_eq!(ForgeKind::GitHub.to_string(), "GitHub");
         assert_eq!(ForgeKind::GitLab.to_string(), "GitLab");
         assert_eq!(ForgeKind::Forgejo.to_string(), "Forgejo");
+        assert_eq!(ForgeKind::GitHub.cli_name(), "gh");
+        assert_eq!(ForgeKind::GitLab.cli_name(), "glab");
+        assert_eq!(ForgeKind::Forgejo.cli_name(), "tea");
+        assert_eq!(ForgeKind::GitHub.token_env_var(), "GITHUB_TOKEN");
+        assert_eq!(ForgeKind::GitLab.token_env_var(), "GITLAB_TOKEN");
+        assert_eq!(ForgeKind::Forgejo.token_env_var(), "FORGEJO_TOKEN");
+    }
+
+    #[test]
+    fn is_open_requires_unmerged_open_or_opened_state() {
+        assert!(is_open(&PrState {
+            merged: false,
+            state: "open".to_string()
+        }));
+        assert!(is_open(&PrState {
+            merged: false,
+            state: "opened".to_string()
+        }));
+        assert!(!is_open(&PrState {
+            merged: true,
+            state: "open".to_string()
+        }));
+        assert!(!is_open(&PrState {
+            merged: false,
+            state: "closed".to_string()
+        }));
+    }
+
+    struct StubMinimalForge {
+        dismisses: Option<bool>,
+        approved: u32,
+        dismiss_calls: std::sync::Mutex<u32>,
+    }
+
+    impl Forge for StubMinimalForge {
+        fn list_open_prs(&self, _o: &str, _r: &str) -> Result<Vec<PullRequest>> {
+            Ok(vec![])
+        }
+        fn create_pr(
+            &self,
+            _o: &str,
+            _r: &str,
+            _t: &str,
+            _b: &str,
+            _h: &str,
+            _ba: &str,
+            _d: bool,
+        ) -> Result<PullRequest> {
+            anyhow::bail!("unimplemented")
+        }
+        fn update_pr_base(&self, _o: &str, _r: &str, _n: u64, _b: &str) -> Result<()> {
+            Ok(())
+        }
+        fn request_reviewers(&self, _o: &str, _r: &str, _n: u64, _v: &[String]) -> Result<()> {
+            Ok(())
+        }
+        fn list_comments(&self, _o: &str, _r: &str, _n: u64) -> Result<Vec<IssueComment>> {
+            Ok(vec![])
+        }
+        fn create_comment(&self, _o: &str, _r: &str, _n: u64, _b: &str) -> Result<IssueComment> {
+            anyhow::bail!("unimplemented")
+        }
+        fn update_comment(&self, _o: &str, _r: &str, _c: u64, _b: &str) -> Result<()> {
+            Ok(())
+        }
+        fn delete_comment(&self, _o: &str, _r: &str, _c: u64) -> Result<()> {
+            Ok(())
+        }
+        fn update_pr_body(&self, _o: &str, _r: &str, _n: u64, _b: &str) -> Result<()> {
+            Ok(())
+        }
+        fn mark_pr_ready(&self, _o: &str, _r: &str, _n: u64) -> Result<()> {
+            Ok(())
+        }
+        fn get_authenticated_user(&self) -> Result<String> {
+            Ok(String::new())
+        }
+        fn find_merged_pr(&self, _o: &str, _r: &str, _h: &str) -> Result<Option<PullRequest>> {
+            Ok(None)
+        }
+        fn merge_pr(&self, _o: &str, _r: &str, _n: u64, _m: MergeMethod) -> Result<()> {
+            Ok(())
+        }
+        fn get_pr_checks_status(&self, _o: &str, _r: &str, _h: &str) -> Result<ChecksStatus> {
+            Ok(ChecksStatus::None)
+        }
+        fn get_pr_reviews(&self, _o: &str, _r: &str, _n: u64) -> Result<ReviewSummary> {
+            Ok(ReviewSummary {
+                approved_count: self.approved,
+                changes_requested: false,
+            })
+        }
+        fn get_pr_mergeability(&self, _o: &str, _r: &str, _n: u64) -> Result<PrMergeability> {
+            anyhow::bail!("unimplemented")
+        }
+        fn get_pr_state(&self, _o: &str, _r: &str, _n: u64) -> Result<PrState> {
+            anyhow::bail!("unimplemented")
+        }
+        fn base_dismisses_stale_approvals(
+            &self,
+            _o: &str,
+            _r: &str,
+            _b: &str,
+        ) -> Result<Option<bool>> {
+            *self.dismiss_calls.lock().unwrap() += 1;
+            Ok(self.dismisses)
+        }
+    }
+
+    struct BareForge;
+
+    impl Forge for BareForge {
+        fn list_open_prs(&self, _o: &str, _r: &str) -> Result<Vec<PullRequest>> {
+            Ok(vec![])
+        }
+        fn create_pr(
+            &self,
+            _o: &str,
+            _r: &str,
+            _t: &str,
+            _b: &str,
+            _h: &str,
+            _ba: &str,
+            _d: bool,
+        ) -> Result<PullRequest> {
+            anyhow::bail!("unimplemented")
+        }
+        fn update_pr_base(&self, _o: &str, _r: &str, _n: u64, _b: &str) -> Result<()> {
+            Ok(())
+        }
+        fn request_reviewers(&self, _o: &str, _r: &str, _n: u64, _v: &[String]) -> Result<()> {
+            Ok(())
+        }
+        fn list_comments(&self, _o: &str, _r: &str, _n: u64) -> Result<Vec<IssueComment>> {
+            Ok(vec![])
+        }
+        fn create_comment(&self, _o: &str, _r: &str, _n: u64, _b: &str) -> Result<IssueComment> {
+            anyhow::bail!("unimplemented")
+        }
+        fn update_comment(&self, _o: &str, _r: &str, _c: u64, _b: &str) -> Result<()> {
+            Ok(())
+        }
+        fn delete_comment(&self, _o: &str, _r: &str, _c: u64) -> Result<()> {
+            Ok(())
+        }
+        fn update_pr_body(&self, _o: &str, _r: &str, _n: u64, _b: &str) -> Result<()> {
+            Ok(())
+        }
+        fn mark_pr_ready(&self, _o: &str, _r: &str, _n: u64) -> Result<()> {
+            Ok(())
+        }
+        fn get_authenticated_user(&self) -> Result<String> {
+            Ok(String::new())
+        }
+        fn find_merged_pr(&self, _o: &str, _r: &str, _h: &str) -> Result<Option<PullRequest>> {
+            Ok(None)
+        }
+        fn merge_pr(&self, _o: &str, _r: &str, _n: u64, _m: MergeMethod) -> Result<()> {
+            Ok(())
+        }
+        fn get_pr_checks_status(&self, _o: &str, _r: &str, _h: &str) -> Result<ChecksStatus> {
+            Ok(ChecksStatus::None)
+        }
+        fn get_pr_reviews(&self, _o: &str, _r: &str, _n: u64) -> Result<ReviewSummary> {
+            anyhow::bail!("unimplemented")
+        }
+        fn get_pr_mergeability(&self, _o: &str, _r: &str, _n: u64) -> Result<PrMergeability> {
+            anyhow::bail!("unimplemented")
+        }
+        fn get_pr_state(&self, _o: &str, _r: &str, _n: u64) -> Result<PrState> {
+            anyhow::bail!("unimplemented")
+        }
+    }
+
+    #[test]
+    fn approvals_dismissed_by_push_checks_base_and_approval_count() {
+        let mut cache = HashMap::new();
+        let f_yes_two = StubMinimalForge {
+            dismisses: Some(true),
+            approved: 2,
+            dismiss_calls: std::sync::Mutex::new(0),
+        };
+        assert_eq!(
+            approvals_dismissed_by_push(&f_yes_two, "o", "r", "main", 1, &mut cache),
+            Some(2)
+        );
+        assert_eq!(
+            approvals_dismissed_by_push(&f_yes_two, "o", "r", "main", 2, &mut cache),
+            Some(2)
+        );
+        assert_eq!(*f_yes_two.dismiss_calls.lock().unwrap(), 1);
+
+        let f_yes_zero = StubMinimalForge {
+            dismisses: Some(true),
+            approved: 0,
+            dismiss_calls: std::sync::Mutex::new(0),
+        };
+        assert_eq!(
+            approvals_dismissed_by_push(&f_yes_zero, "o", "r", "other", 1, &mut cache),
+            None
+        );
+
+        let f_no = StubMinimalForge {
+            dismisses: Some(false),
+            approved: 3,
+            dismiss_calls: std::sync::Mutex::new(0),
+        };
+        assert_eq!(
+            approvals_dismissed_by_push(&f_no, "o", "r", "dev", 1, &mut cache),
+            None
+        );
+    }
+
+    #[test]
+    fn forge_trait_defaults_return_empty_none_or_err() {
+        let f = BareForge;
+        assert!(f.get_authenticated_emails().unwrap().is_empty());
+        assert!(f.list_recently_merged_prs("o", "r").unwrap().is_empty());
+        assert!(f.get_stack("o", "r", 1).unwrap().is_none());
+        assert_eq!(
+            f.base_dismisses_stale_approvals("o", "r", "m").unwrap(),
+            None
+        );
+        assert!(f.batch_pr_status("o", "r", &[]).is_none());
+        assert!(f.get_pr("o", "r", 1).is_err());
+        assert!(f.close_pr("o", "r", 1).is_err());
+        assert!(f.reopen_pr("o", "r", 1).is_err());
+        assert!(f.convert_to_draft("o", "r", 1).is_err());
+        assert!(f.remove_reviewers("o", "r", 1, &[]).is_err());
+        assert!(f.get_branch_head("o", "r", "b").is_err());
     }
 }

@@ -1203,6 +1203,16 @@ mod tests {
             parse_checks_status(&check_runs, &status),
             ChecksStatus::Fail
         );
+
+        let completed_without_conclusion = serde_json::json!({
+            "check_runs": [
+                {"conclusion": null, "status": "completed"},
+            ]
+        });
+        assert_eq!(
+            parse_checks_status(&completed_without_conclusion, &status),
+            ChecksStatus::Fail
+        );
     }
 
     #[test]
@@ -1630,5 +1640,314 @@ mod tests {
             .collect();
         assert_eq!(heads, vec![(2, "bbb")]);
         assert_eq!(server.request_lines(), vec![format!("GET {path}")]);
+    }
+
+    fn only_request(server: &StubServer) -> (String, serde_json::Value) {
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 1, "{reqs:?}");
+        let body = serde_json::from_str(&reqs[0].body).unwrap_or(serde_json::Value::Null);
+        (format!("{} {}", reqs[0].method, reqs[0].target), body)
+    }
+
+    const GITHUB_PR_JSON: &str = r#"{
+        "number": 42,
+        "html_url": "https://github.com/o/r/pull/42",
+        "title": "Add auth",
+        "body": "Body",
+        "base": {"ref": "main", "label": "o:main", "sha": "b1"},
+        "head": {"ref": "auth", "label": "o:auth", "sha": "h1"},
+        "draft": false,
+        "node_id": "PR_42",
+        "merged_at": null
+    }"#;
+
+    #[test]
+    fn list_open_prs_fetches_paginated_open_pulls() {
+        let path = "/repos/o/r/pulls?state=open&per_page=100";
+        let body = format!("[{GITHUB_PR_JSON}]");
+        let server = StubServer::start(vec![route("GET", path, 200, &body)]);
+
+        let prs = stub_forge(&server)
+            .list_open_prs("o", "r")
+            .expect("open prs");
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0].number, 42);
+        assert_eq!(server.request_lines(), vec![format!("GET {path}")]);
+    }
+
+    #[test]
+    fn create_pr_posts_pull_payload_with_optional_draft() {
+        let server =
+            StubServer::start(vec![route("POST", "/repos/o/r/pulls", 201, GITHUB_PR_JSON)]);
+
+        let pr = stub_forge(&server)
+            .create_pr("o", "r", "Add auth", "Body", "auth", "main", true)
+            .expect("created");
+        assert_eq!(pr.number, 42);
+        assert_eq!(
+            only_request(&server),
+            (
+                "POST /repos/o/r/pulls".to_string(),
+                serde_json::json!({
+                    "title": "Add auth",
+                    "head": "auth",
+                    "base": "main",
+                    "body": "Body",
+                    "draft": true,
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn update_pr_base_and_body_patch_pull_request() {
+        let server = StubServer::start(vec![route("PATCH", "/repos/o/r/pulls/7", 200, "{}")]);
+        let forge = stub_forge(&server);
+
+        forge.update_pr_base("o", "r", 7, "develop").unwrap();
+        forge.update_pr_body("o", "r", 7, "updated body").unwrap();
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reqs[0].body).unwrap(),
+            serde_json::json!({ "base": "develop" })
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reqs[1].body).unwrap(),
+            serde_json::json!({ "body": "updated body" })
+        );
+    }
+
+    #[test]
+    fn request_reviewers_posts_when_nonempty_and_skips_when_empty() {
+        let path = "/repos/o/r/pulls/7/requested_reviewers";
+        let server = StubServer::start(vec![route("POST", path, 201, "{}")]);
+        let forge = stub_forge(&server);
+
+        forge.request_reviewers("o", "r", 7, &[]).unwrap();
+        assert!(server.requests().is_empty());
+
+        forge
+            .request_reviewers("o", "r", 7, &["alice".to_string()])
+            .unwrap();
+        assert_eq!(
+            only_request(&server),
+            (
+                format!("POST {path}"),
+                serde_json::json!({ "reviewers": ["alice"] })
+            )
+        );
+    }
+
+    #[test]
+    fn list_create_and_update_comments_hit_issue_comment_endpoints() {
+        let list_path = "/repos/o/r/issues/7/comments?per_page=100";
+        let create_path = "/repos/o/r/issues/7/comments";
+        let update_path = "/repos/o/r/issues/comments/99";
+        let server = StubServer::start(vec![
+            route("GET", list_path, 200, r#"[{"id":99,"body":"hi"}]"#),
+            route("POST", create_path, 201, r#"{"id":100,"body":"new"}"#),
+            route("PATCH", update_path, 200, r#"{"id":99,"body":"edited"}"#),
+        ]);
+        let forge = stub_forge(&server);
+
+        let list = forge.list_comments("o", "r", 7).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, 99);
+
+        let created = forge.create_comment("o", "r", 7, "new").unwrap();
+        assert_eq!(created.id, 100);
+
+        forge.update_comment("o", "r", 99, "edited").unwrap();
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[2].method, "PATCH");
+        assert_eq!(reqs[2].target, update_path);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reqs[2].body).unwrap(),
+            serde_json::json!({ "body": "edited" })
+        );
+    }
+
+    #[test]
+    fn find_merged_pr_and_user_identity_endpoints() {
+        let merged_path = "/repos/o/r/pulls?head=o:feat%2Fx&state=closed";
+        let merged_body = serde_json::json!([{
+            "number": 5, "html_url": "", "title": "t", "body": null,
+            "base": {"ref": "main"}, "head": {"ref": "feat/x"},
+            "merged_at": "2026-10-05T00:00:00Z"
+        }]);
+        let server = StubServer::start(vec![
+            route("GET", merged_path, 200, &merged_body.to_string()),
+            route("GET", "/user", 200, r#"{"login":"octocat"}"#),
+            route(
+                "GET",
+                "/user/emails",
+                200,
+                r#"[{"email":"a@x.com","verified":true},{"email":"b@x.com","verified":false}]"#,
+            ),
+        ]);
+        let forge = stub_forge(&server);
+
+        let pr = forge.find_merged_pr("o", "r", "feat/x").unwrap().unwrap();
+        assert_eq!(pr.number, 5);
+        assert_eq!(forge.get_authenticated_user().unwrap(), "octocat");
+        assert_eq!(forge.get_authenticated_emails().unwrap(), vec!["a@x.com"]);
+    }
+
+    #[test]
+    fn base_dismisses_stale_approvals_prefers_classic_then_falls_back_to_rulesets() {
+        let classic_true = r#"{"data":{"repository":{"ref":{"branchProtectionRule":{"dismissesStaleReviews":true}}}}}"#;
+        let classic_none = r#"{"data":{"repository":{"ref":{"branchProtectionRule":null}}}}"#;
+        let rules_path = "/repos/o/r/rules/branches/release%2F1";
+
+        // 1. Classic rule returns Some(true) — stops without calling rules REST.
+        let s1 = StubServer::start(vec![route("POST", "/graphql", 200, classic_true)]);
+        assert_eq!(
+            stub_forge(&s1)
+                .base_dismisses_stale_approvals("o", "r", "release/1")
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(s1.request_lines(), vec!["POST /graphql"]);
+
+        // 2. Classic returns None — falls back to rules endpoint.
+        let s2 = StubServer::start(vec![
+            route("POST", "/graphql", 200, classic_none),
+            route(
+                "GET",
+                rules_path,
+                200,
+                r#"[{"type":"pull_request","parameters":{"dismiss_stale_reviews_on_push":true}}]"#,
+            ),
+        ]);
+        assert_eq!(
+            stub_forge(&s2)
+                .base_dismisses_stale_approvals("o", "r", "release/1")
+                .unwrap(),
+            Some(true)
+        );
+
+        // 3. GraphQL fails, rules returns false -> Some(false); both fail -> None.
+        let s3 = StubServer::start(vec![
+            route("POST", "/graphql", 500, "{}"),
+            route("GET", rules_path, 200, "[]"),
+        ]);
+        assert_eq!(
+            stub_forge(&s3)
+                .base_dismisses_stale_approvals("o", "r", "release/1")
+                .unwrap(),
+            Some(false)
+        );
+
+        let s4 = StubServer::start(vec![
+            route("POST", "/graphql", 500, "{}"),
+            route("GET", rules_path, 403, "{}"),
+        ]);
+        assert_eq!(
+            stub_forge(&s4)
+                .base_dismisses_stale_approvals("o", "r", "release/1")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn merge_pr_puts_merge_method() {
+        let server = StubServer::start(vec![route("PUT", "/repos/o/r/pulls/7/merge", 200, "{}")]);
+        stub_forge(&server)
+            .merge_pr("o", "r", 7, MergeMethod::Rebase)
+            .unwrap();
+        assert_eq!(
+            only_request(&server),
+            (
+                "PUT /repos/o/r/pulls/7/merge".to_string(),
+                serde_json::json!({ "merge_method": "rebase" })
+            )
+        );
+    }
+
+    #[test]
+    fn batch_pr_status_handles_empty_errors_null_and_checks_refill() {
+        // Empty input returns None without requests.
+        let s0 = StubServer::start(vec![]);
+        assert!(stub_forge(&s0).batch_pr_status("o", "r", &[]).is_none());
+        assert!(s0.requests().is_empty());
+
+        // Missing pr0 (null) drops to None.
+        let s1 = StubServer::start(vec![route(
+            "POST",
+            "/graphql",
+            200,
+            r#"{"data":{"repository":{"pr0":null}}}"#,
+        )]);
+        assert!(
+            stub_forge(&s1)
+                .batch_pr_status("o", "r", &[(7, "feat".to_string())])
+                .is_none()
+        );
+
+        // Checks truncated -> refills via REST checks endpoint.
+        let graphql = r#"{"data":{"repository":{"pr0":{
+            "mergeable":"MERGEABLE",
+            "reviews":{"totalCount":1,"nodes":[{"state":"APPROVED","author":{"login":"a"}}]},
+            "commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"totalCount":150,"nodes":[{"__typename":"CheckRun","conclusion":"SUCCESS","status":"COMPLETED"}]}}}}]}
+        }}}}"#;
+        let s2 = StubServer::start(vec![
+            route("POST", "/graphql", 200, graphql),
+            route(
+                "GET",
+                "/repos/o/r/commits/feat%2Fx/check-runs?per_page=100",
+                200,
+                r#"{"check_runs":[{"conclusion":"failure","status":"completed"}]}"#,
+            ),
+            route(
+                "GET",
+                "/repos/o/r/commits/feat%2Fx/status?per_page=100",
+                200,
+                r#"{"statuses":[]}"#,
+            ),
+        ]);
+        let map = stub_forge(&s2)
+            .batch_pr_status("o", "r", &[(7, "feat/x".to_string())])
+            .expect("batch");
+        assert_eq!(map[&7].checks, Some(ChecksStatus::Fail));
+        assert_eq!(map[&7].reviews.as_ref().unwrap().approved_count, 1);
+
+        // Refill fails -> keeps the batched checks value rather than dropping it.
+        let s3 = StubServer::start(vec![route("POST", "/graphql", 200, graphql)]);
+        let map3 = stub_forge(&s3)
+            .batch_pr_status("o", "r", &[(7, "feat/x".to_string())])
+            .expect("batch");
+        assert_eq!(map3[&7].checks, Some(ChecksStatus::Pass));
+    }
+
+    #[test]
+    fn per_pr_status_state_and_mergeability_query_rest_endpoints() {
+        let server = StubServer::start(vec![
+            route(
+                "GET",
+                "/repos/o/r/pulls/7/reviews?per_page=100",
+                200,
+                r#"[{"user":{"login":"alice"},"state":"APPROVED"}]"#,
+            ),
+            route(
+                "GET",
+                "/repos/o/r/pulls/7",
+                200,
+                r#"{"state":"open","merged_at":null,"mergeable":false,"mergeable_state":"dirty"}"#,
+            ),
+        ]);
+        let forge = stub_forge(&server);
+
+        let reviews = forge.get_pr_reviews("o", "r", 7).unwrap();
+        assert_eq!(reviews.approved_count, 1);
+        let state = forge.get_pr_state("o", "r", 7).unwrap();
+        assert_eq!(state.state, "open");
+        assert!(!state.merged);
+        let mergeability = forge.get_pr_mergeability("o", "r", 7).unwrap();
+        assert_eq!(mergeability.mergeable, Some(false));
+        assert_eq!(mergeability.mergeable_state, "dirty");
     }
 }

@@ -863,4 +863,192 @@ mod tests {
         assert_eq!(heads, vec![(2, "bbb")]);
         assert_eq!(server.request_lines(), vec![format!("GET {path}")]);
     }
+
+    #[test]
+    fn list_open_prs_fetches_paginated_open_pulls() {
+        let path = "/repos/o/r/pulls?state=open&page=1&limit=50";
+        let body = format!("[{FORGEJO_PR_RESPONSE}]");
+        let server = StubServer::start(vec![route("GET", path, 200, &body)]);
+
+        let prs = stub_forge(&server)
+            .list_open_prs("o", "r")
+            .expect("open prs");
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0].number, 42);
+        assert_eq!(prs[0].head.ref_name, "auth");
+        assert_eq!(server.request_lines(), vec![format!("GET {path}")]);
+    }
+
+    #[test]
+    fn create_pr_posts_pr_payload() {
+        let server = StubServer::start(vec![route(
+            "POST",
+            "/repos/o/r/pulls",
+            201,
+            FORGEJO_PR_RESPONSE,
+        )]);
+
+        let pr = stub_forge(&server)
+            .create_pr("o", "r", "Add auth", "Body", "auth", "main", true)
+            .expect("created");
+        assert_eq!(pr.number, 42);
+        assert_eq!(
+            only_request(&server),
+            (
+                "POST /repos/o/r/pulls".to_string(),
+                serde_json::json!({
+                    "title": "Add auth",
+                    "body": "Body",
+                    "head": "auth",
+                    "base": "main",
+                    "draft": true,
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn update_pr_base_patches_base_branch() {
+        let server = StubServer::start(vec![route("PATCH", "/repos/o/r/pulls/7", 200, "{}")]);
+
+        stub_forge(&server)
+            .update_pr_base("o", "r", 7, "develop")
+            .expect("200 is success");
+        assert_eq!(
+            only_request(&server),
+            (
+                "PATCH /repos/o/r/pulls/7".to_string(),
+                serde_json::json!({ "base": "develop" })
+            )
+        );
+    }
+
+    #[test]
+    fn request_reviewers_posts_when_nonempty_and_skips_when_empty() {
+        let path = "/repos/o/r/pulls/7/requested_reviewers";
+        let server = StubServer::start(vec![route("POST", path, 201, "{}")]);
+        let forge = stub_forge(&server);
+
+        forge
+            .request_reviewers("o", "r", 7, &[])
+            .expect("empty is a no-op");
+        assert!(server.requests().is_empty());
+
+        forge
+            .request_reviewers("o", "r", 7, &["alice".to_string(), "bob".to_string()])
+            .expect("201 is success");
+        assert_eq!(
+            only_request(&server),
+            (
+                format!("POST {path}"),
+                serde_json::json!({ "reviewers": ["alice", "bob"] })
+            )
+        );
+    }
+
+    #[test]
+    fn list_comments_fetches_paginated_issue_comments() {
+        let path = "/repos/o/r/issues/7/comments?page=1&limit=50";
+        let server = StubServer::start(vec![route(
+            "GET",
+            path,
+            200,
+            r#"[{"id":10,"body":"first"},{"id":11,"body":null}]"#,
+        )]);
+
+        let comments = stub_forge(&server)
+            .list_comments("o", "r", 7)
+            .expect("comments");
+        assert_eq!(comments.len(), 2);
+        assert_eq!(comments[0].id, 10);
+        assert_eq!(comments[0].body.as_deref(), Some("first"));
+        assert_eq!(comments[1].id, 11);
+        assert_eq!(comments[1].body, None);
+        assert_eq!(server.request_lines(), vec![format!("GET {path}")]);
+    }
+
+    #[test]
+    fn create_and_update_comment_write_issue_comments() {
+        let server = StubServer::start(vec![
+            route(
+                "POST",
+                "/repos/o/r/issues/7/comments",
+                201,
+                r#"{"id":99,"body":"created"}"#,
+            ),
+            route(
+                "PATCH",
+                "/repos/o/r/issues/comments/99",
+                200,
+                r#"{"id":99,"body":"updated"}"#,
+            ),
+        ]);
+        let forge = stub_forge(&server);
+
+        let created = forge
+            .create_comment("o", "r", 7, "created")
+            .expect("created");
+        assert_eq!(created.id, 99);
+        assert_eq!(created.body.as_deref(), Some("created"));
+
+        forge
+            .update_comment("o", "r", 99, "updated")
+            .expect("updated");
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(reqs[0].target, "/repos/o/r/issues/7/comments");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reqs[0].body).unwrap(),
+            serde_json::json!({ "body": "created" })
+        );
+        assert_eq!(reqs[1].method, "PATCH");
+        assert_eq!(reqs[1].target, "/repos/o/r/issues/comments/99");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reqs[1].body).unwrap(),
+            serde_json::json!({ "body": "updated" })
+        );
+    }
+
+    #[test]
+    fn get_pr_status_endpoints_query_expected_paths() {
+        let server = StubServer::start(vec![
+            route(
+                "GET",
+                "/repos/o/r/commits/feat%2Fx/status",
+                200,
+                r#"{"statuses":[{"status":"success"}]}"#,
+            ),
+            route(
+                "GET",
+                "/repos/o/r/pulls/7/reviews?page=1&limit=50",
+                200,
+                r#"[{"user":{"login":"alice"},"state":"APPROVED"}]"#,
+            ),
+            route(
+                "GET",
+                "/repos/o/r/pulls/7",
+                200,
+                r#"{"merged":false,"state":"open","mergeable":true}"#,
+            ),
+        ]);
+        let forge = stub_forge(&server);
+
+        assert_eq!(
+            forge.get_pr_checks_status("o", "r", "feat/x").unwrap(),
+            ChecksStatus::Pass
+        );
+        let reviews = forge.get_pr_reviews("o", "r", 7).unwrap();
+        assert_eq!(reviews.approved_count, 1);
+        assert!(!reviews.changes_requested);
+
+        let state = forge.get_pr_state("o", "r", 7).unwrap();
+        assert!(!state.merged);
+        assert_eq!(state.state, "open");
+
+        let mergeability = forge.get_pr_mergeability("o", "r", 7).unwrap();
+        assert_eq!(mergeability.mergeable, Some(true));
+        assert_eq!(mergeability.mergeable_state, "clean");
+    }
 }

@@ -248,4 +248,27 @@ mod tests {
         c.delete("d").expect("resent");
         assert_eq!(server.request_lines().len(), 4);
     }
+
+    #[test]
+    fn reset_header_uses_current_epoch_to_compute_short_wait() {
+        let reset = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string();
+        let limited = route_with_headers(
+            "GET",
+            "/r",
+            429,
+            "{}",
+            &[
+                ("x-ratelimit-remaining", "0"),
+                ("x-ratelimit-reset", &reset),
+            ],
+        );
+        let server = StubServer::start(vec![limited, route("GET", "/r", 200, r#"{"ok":1}"#)]);
+        let value = client(&server).get("r").expect("resent after reset wait");
+        assert_eq!(value["ok"], 1);
+        assert_eq!(server.request_lines(), vec!["GET /r", "GET /r"]);
+    }
 }

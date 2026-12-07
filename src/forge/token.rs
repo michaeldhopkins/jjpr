@@ -217,11 +217,14 @@ mod tests {
         assert_eq!(vars, vec!["FORGEJO_TOKEN"]);
     }
 
+    static FORGEJO_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_resolve_token_error_mentions_custom_env() {
+        let _guard = FORGEJO_ENV_LOCK.lock().expect("env lock");
         // Temporarily clear default env vars so the test reaches the error path
         let saved = std::env::var("FORGEJO_TOKEN").ok();
-        // SAFETY: test is single-threaded for this env var; restored immediately after
+        // SAFETY: serialized by FORGEJO_ENV_LOCK; restored immediately after.
         unsafe { std::env::remove_var("FORGEJO_TOKEN") };
 
         let var_name = "JJPR_TEST_NONEXISTENT_TOKEN_42_ZZZZZ";
@@ -229,7 +232,7 @@ mod tests {
 
         // Restore
         if let Some(val) = saved {
-            // SAFETY: as for the removal above; this puts the saved value back.
+            // SAFETY: serialized by FORGEJO_ENV_LOCK; puts the saved value back.
             unsafe { std::env::set_var("FORGEJO_TOKEN", val) };
         }
 
@@ -238,6 +241,42 @@ mod tests {
             err.to_string().contains(var_name),
             "error should mention {var_name}: {err}"
         );
+    }
+
+    #[test]
+    fn test_resolve_token_skips_empty_env_vars_and_uses_nonempty() {
+        let _guard = FORGEJO_ENV_LOCK.lock().expect("env lock");
+        let saved = std::env::var("FORGEJO_TOKEN").ok();
+        let custom_set = "JJPR_TEST_CUSTOM_TOKEN_SET_42";
+        let custom_empty = "JJPR_TEST_CUSTOM_TOKEN_EMPTY_42";
+        // SAFETY: serialized by FORGEJO_ENV_LOCK and cleaned up before return.
+        unsafe {
+            std::env::set_var(custom_set, "tok-custom");
+            std::env::set_var(custom_empty, "");
+            std::env::set_var("FORGEJO_TOKEN", "tok-default");
+        }
+
+        let got_custom = resolve_token(ForgeKind::Forgejo, None, Some(custom_set));
+        let got_fallback = resolve_token(ForgeKind::Forgejo, None, Some(custom_empty));
+        // SAFETY: serialized by FORGEJO_ENV_LOCK.
+        unsafe {
+            std::env::set_var("FORGEJO_TOKEN", "");
+        }
+        let got_empty = resolve_token(ForgeKind::Forgejo, None, None);
+
+        // SAFETY: serialized by FORGEJO_ENV_LOCK; restore process env.
+        unsafe {
+            std::env::remove_var(custom_set);
+            std::env::remove_var(custom_empty);
+            match saved {
+                Some(val) => std::env::set_var("FORGEJO_TOKEN", val),
+                None => std::env::remove_var("FORGEJO_TOKEN"),
+            }
+        }
+
+        assert_eq!(got_custom.expect("custom token"), "tok-custom");
+        assert_eq!(got_fallback.expect("default fallback"), "tok-default");
+        assert!(got_empty.is_err(), "empty default env var must not succeed");
     }
 
     #[test]
