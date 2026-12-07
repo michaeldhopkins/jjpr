@@ -3,7 +3,7 @@ document.addEventListener('DOMContentLoaded', function() {
     if (nav) {
         var footer = document.createElement('div');
         footer.className = 'version-footer';
-        footer.textContent = 'jjpr v0.45.2';
+        footer.textContent = 'jjpr v0.45.3';
         nav.parentNode.insertBefore(footer, nav.nextSibling);
     }
 });
