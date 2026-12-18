@@ -73,6 +73,22 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn parse_mr_treats_zero_project_ids_as_none() {
+        let mr = serde_json::json!({
+            "iid": 5,
+            "source_project_id": 0,
+            "target_project_id": 0,
+            "source_branch": "feat",
+            "target_branch": "main",
+            "source_namespace": { "path": "forker" },
+        });
+        let pr = parse_mr(&mr).unwrap();
+        assert_eq!(pr.head.repo_id, None);
+        assert_eq!(pr.base.repo_id, None);
+        assert_eq!(pr.head.label, "forker:feat");
+    }
+
     proptest! {
         #[test]
         fn parse_mr_only_marks_same_project_when_positive_ids_match(

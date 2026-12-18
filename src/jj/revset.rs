@@ -263,6 +263,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn exact_remote_bookmark_legacy_formats_name_and_remote() {
+        assert_eq!(
+            exact_remote_bookmark_legacy("feat/auth", "origin"),
+            "exact:feat/auth@origin"
+        );
+    }
+
     proptest! {
         /// Whatever the name, jj reads the literal back as exactly that name, and
         /// nothing after it: no character in a name can end the literal early.

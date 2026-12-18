@@ -158,14 +158,15 @@ pub fn run_with_forge(
     let track_remote = choice.track_remote;
 
     if opts.dry_run {
-        print_dry_run(
+        write_dry_run(
+            &mut std::io::stdout(),
             forge_kind,
             &pr,
             remote_name,
             &src_ref,
             &choice,
             track_remote,
-        );
+        )?;
         return Ok(());
     }
 
@@ -182,7 +183,14 @@ pub fn run_with_forge(
     let final_name = checkout_via_verified_temp_ref(jj, target)?;
 
     jj.new_working_copy(&revset::symbol(&final_name))?;
-    print_summary(forge_kind, &pr, &final_name, track_remote, remote_name);
+    write_summary(
+        &mut std::io::stdout(),
+        forge_kind,
+        &pr,
+        &final_name,
+        track_remote,
+        remote_name,
+    )?;
     Ok(())
 }
 
@@ -315,55 +323,64 @@ fn sanitize_terminal_text(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
-fn print_dry_run(
+fn write_dry_run(
+    out: &mut impl std::io::Write,
     kind: ForgeKind,
     pr: &PullRequest,
     remote_name: &str,
     src_ref: &str,
     choice: &BookmarkChoice,
     track_remote: bool,
-) {
+) -> std::io::Result<()> {
     let label = kind.format_ref(pr.number);
     let title = sanitize_terminal_text(&pr.title);
-    println!(
+    writeln!(
+        out,
         "Would check out {} ({label}): {title}",
         kind.request_abbreviation()
-    );
-    println!("  Would fetch {src_ref} from '{remote_name}'");
+    )?;
+    writeln!(out, "  Would fetch {src_ref} from '{remote_name}'")?;
     if track_remote {
-        println!(
+        writeln!(
+            out,
             "  Would set bookmark '{}' tracking branch '{}' on remote '{remote_name}'",
             choice.name, choice.name
-        );
+        )?;
     } else {
-        println!("  Would set local bookmark '{}'", choice.name);
+        writeln!(out, "  Would set local bookmark '{}'", choice.name)?;
     }
-    println!(
+    writeln!(
+        out,
         "  Would switch working copy to a new change on '{}'",
         choice.name
-    );
+    )
 }
 
-fn print_summary(
+fn write_summary(
+    out: &mut impl std::io::Write,
     kind: ForgeKind,
     pr: &PullRequest,
     bookmark: &str,
     track_remote: bool,
     remote_name: &str,
-) {
+) -> std::io::Result<()> {
     let label = format!(
         "{} {}",
         kind.request_abbreviation(),
         kind.format_ref(pr.number)
     );
     if track_remote {
-        println!("Checked out {label} at bookmark '{bookmark}' (tracking on '{remote_name}')");
+        writeln!(
+            out,
+            "Checked out {label} at bookmark '{bookmark}' (tracking on '{remote_name}')"
+        )?;
     } else {
-        println!("Checked out {label} at bookmark '{bookmark}'");
+        writeln!(out, "Checked out {label} at bookmark '{bookmark}'")?;
     }
     if !pr.html_url.is_empty() {
-        println!("  {}", sanitize_terminal_text(&pr.html_url));
+        writeln!(out, "  {}", sanitize_terminal_text(&pr.html_url))?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -382,6 +399,7 @@ mod tests {
         calls: Mutex<Vec<String>>,
         local_bookmarks: Vec<Bookmark>,
         imported_commit: String,
+        fail_delete_ref: bool,
     }
 
     impl RecordingStubJj {
@@ -390,6 +408,7 @@ mod tests {
                 calls: Mutex::new(Vec::new()),
                 local_bookmarks: Vec::new(),
                 imported_commit: imported_commit.to_string(),
+                fail_delete_ref: false,
             }
         }
 
@@ -456,6 +475,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("git_delete_ref:{ref_name}"));
+            if self.fail_delete_ref {
+                anyhow::bail!("simulated delete failure");
+            }
             Ok(())
         }
         fn git_update_ref(&self, _: &Path, ref_name: &str, commit_id: &str) -> Result<()> {
@@ -844,6 +866,138 @@ mod tests {
         assert_eq!(
             sanitize_terminal_text("bad\x1b[31mtitle\r\n\x07"),
             "bad[31mtitle"
+        );
+    }
+
+    #[test]
+    fn write_dry_run_and_summary_format_tracked_local_and_url_lines() {
+        use crate::forge::types::PullRequestRef;
+        let mut pr = PullRequest {
+            number: 42,
+            html_url: "https://github.com/o/r/pull/42".to_string(),
+            title: "Fix\x1b[31m auth".to_string(),
+            body: None,
+            base: PullRequestRef {
+                ref_name: "main".to_string(),
+                label: "o:main".to_string(),
+                sha: String::new(),
+                repo_id: Some(10),
+            },
+            head: PullRequestRef {
+                ref_name: "feat".to_string(),
+                label: "o:feat".to_string(),
+                sha: "abc1234567".to_string(),
+                repo_id: Some(10),
+            },
+            draft: false,
+            node_id: String::new(),
+            merged_at: None,
+            requested_reviewers: vec![],
+            author: String::new(),
+            stack: None,
+        };
+        let choice = BookmarkChoice {
+            name: "feat".to_string(),
+            action: BookmarkAction::Create,
+            track_remote: true,
+        };
+
+        let mut buf = Vec::new();
+        write_dry_run(
+            &mut buf,
+            ForgeKind::GitHub,
+            &pr,
+            "origin",
+            "refs/pull/42/head",
+            &choice,
+            true,
+        )
+        .unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert!(
+            out.contains("Would check out PR (#42): Fix[31m auth"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Would fetch refs/pull/42/head from 'origin'"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Would set bookmark 'feat' tracking branch 'feat' on remote 'origin'"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Would switch working copy to a new change on 'feat'"),
+            "{out}"
+        );
+
+        let mut buf = Vec::new();
+        write_dry_run(
+            &mut buf,
+            ForgeKind::GitHub,
+            &pr,
+            "origin",
+            "refs/pull/42/head",
+            &choice,
+            false,
+        )
+        .unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.contains("Would set local bookmark 'feat'"), "{out}");
+
+        let mut buf = Vec::new();
+        write_summary(&mut buf, ForgeKind::GitHub, &pr, "feat", true, "origin").unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert!(
+            out.contains("Checked out PR #42 at bookmark 'feat' (tracking on 'origin')"),
+            "{out}"
+        );
+        assert!(out.contains("https://github.com/o/r/pull/42"), "{out}");
+
+        pr.html_url.clear();
+        let mut buf = Vec::new();
+        write_summary(&mut buf, ForgeKind::GitHub, &pr, "pr-42", false, "origin").unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert_eq!(out, "Checked out PR #42 at bookmark 'pr-42'\n");
+    }
+
+    #[test]
+    fn cleanup_error_is_propagated_not_swallowed_by_drop() {
+        let fork_body = r#"{"number":43,"html_url":"https://github.com/o/r/pull/43","title":"Fork",
+            "state":"open","merged_at":null,"node_id":"PR_43",
+            "base":{"ref":"main","repo":{"id":10}},"head":{"ref":"patch","label":"forker:patch","sha":"def5678901","repo":{"id":99}}}"#;
+        let server = StubServer::start(vec![route("GET", "/repos/o/r/pulls/43", 200, fork_body)]);
+        let forge = GitHubForge::new(ForgeClient::new(
+            server.base_url(),
+            "tok".to_string(),
+            AuthScheme::Bearer,
+            PaginationStyle::LinkHeader,
+        ));
+        let mut jj = RecordingStubJj::new("def5678901");
+        jj.fail_delete_ref = true;
+        let repo_info = RepoInfo {
+            owner: "o".to_string(),
+            repo: "r".to_string(),
+        };
+        let err = run_with_forge(
+            &jj,
+            &forge,
+            &RemoteTarget {
+                forge_kind: ForgeKind::GitHub,
+                remote_name: "origin",
+                remote_host: Some("github.com"),
+                repo_info: &repo_info,
+            },
+            CheckoutOptions {
+                pr_input: "43",
+                bookmark_override: None,
+                dry_run: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("simulated delete failure"),
+            "{err}"
         );
     }
 }

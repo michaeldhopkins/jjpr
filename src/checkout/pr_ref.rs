@@ -40,7 +40,7 @@ pub struct PrUrl {
 /// GitLab, or Forgejo/Codeberg. Rejects everything else (branch names, refspecs,
 /// flags, userinfo-bearing URLs, issue URLs, path traversal).
 pub fn parse_pr_ref(input: &str) -> Result<PrRef> {
-    if input.is_empty() || input.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if input.chars().any(|c| c.is_control() || c.is_whitespace()) {
         bail!(invalid_pr_ref_message(input));
     }
 
@@ -63,7 +63,7 @@ fn invalid_pr_ref_message(input: &str) -> String {
 }
 
 fn parse_positive_pr_number(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let n = s.parse::<u64>().ok()?;
@@ -520,6 +520,77 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("upstream")
+        );
+    }
+
+    #[test]
+    fn parse_pr_ref_rejects_control_whitespace_authority_and_host_port_edge_cases() {
+        for bad in [
+            "",
+            "+42",
+            "https://github.com/o\x07/r/pull/42",
+            "https://github.com/o /r/pull/42",
+            "https:///o/r/pull/42",
+            "https://user@github.com/o/r/pull/42",
+            "https://github.com?x/o/r/pull/42",
+            "https://github.com#x/o/r/pull/42",
+            "https://github.com/-/r/pull/42",
+            "https://github.com/o/-/pull/42",
+            "https://[::1]:/o/r/pull/42",
+            "https://[::1]:abc/o/r/pull/42",
+            "https://:443/o/r/pull/42",
+            "https://github.com:/o/r/pull/42",
+            "https://github.com:abc/o/r/pull/42",
+        ] {
+            assert!(parse_pr_ref(bad).is_err(), "expected err for {bad:?}");
+        }
+        assert!(parse_pr_ref("https://[::1]:8443/o/r/pull/42").is_ok());
+        assert!(parse_pr_ref("https://[::1]/o/r/pull/42").is_ok());
+    }
+
+    #[test]
+    fn classify_pr_origin_rejects_zero_repo_ids() {
+        use crate::forge::types::PullRequestRef;
+        let make = |head_id, base_id| PullRequest {
+            number: 1,
+            html_url: String::new(),
+            title: String::new(),
+            body: None,
+            base: PullRequestRef {
+                ref_name: "main".to_string(),
+                label: "o:main".to_string(),
+                sha: String::new(),
+                repo_id: base_id,
+            },
+            head: PullRequestRef {
+                ref_name: "feat".to_string(),
+                label: "o:feat".to_string(),
+                sha: String::new(),
+                repo_id: head_id,
+            },
+            draft: false,
+            node_id: String::new(),
+            merged_at: None,
+            requested_reviewers: vec![],
+            author: String::new(),
+            stack: None,
+        };
+        assert_eq!(
+            classify_pr_origin(&make(Some(0), Some(0))),
+            PrOrigin::Unknown
+        );
+        assert_eq!(
+            classify_pr_origin(&make(Some(0), Some(10))),
+            PrOrigin::Unknown
+        );
+        assert_eq!(
+            classify_pr_origin(&make(Some(10), Some(0))),
+            PrOrigin::Unknown
+        );
+        assert_eq!(classify_pr_origin(&make(None, Some(0))), PrOrigin::Unknown);
+        assert_eq!(
+            classify_pr_origin(&make(None, Some(10))),
+            PrOrigin::DeletedFork
         );
     }
 

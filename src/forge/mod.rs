@@ -675,4 +675,45 @@ mod tests {
         assert!(f.remove_reviewers("o", "r", 1, &[]).is_err());
         assert!(f.get_branch_head("o", "r", "b").is_err());
     }
+
+    #[test]
+    fn build_pr_map_filters_by_positive_matching_repo_ids() {
+        let make =
+            |branch: &str, head_id: Option<u64>, base_id: Option<u64>, label: &str| PullRequest {
+                number: 1,
+                html_url: String::new(),
+                title: String::new(),
+                body: None,
+                base: PullRequestRef {
+                    ref_name: "main".to_string(),
+                    label: "o:main".to_string(),
+                    sha: String::new(),
+                    repo_id: base_id,
+                },
+                head: PullRequestRef {
+                    ref_name: branch.to_string(),
+                    label: label.to_string(),
+                    sha: String::new(),
+                    repo_id: head_id,
+                },
+                draft: false,
+                node_id: String::new(),
+                merged_at: None,
+                requested_reviewers: vec![],
+                author: String::new(),
+                stack: None,
+            };
+        let prs = vec![
+            // Same positive repo_id: included even with mismatched label.
+            make("same", Some(10), Some(10), "other:same"),
+            // Different positive repo_ids: excluded even with empty label.
+            make("fork", Some(99), Some(10), ""),
+            // Zero repo_ids: excluded even when equal and empty label.
+            make("zero", Some(0), Some(0), ""),
+        ];
+        let map = build_pr_map(prs, "o");
+        assert!(map.contains_key("same"));
+        assert!(!map.contains_key("fork"));
+        assert!(!map.contains_key("zero"));
+    }
 }

@@ -581,3 +581,60 @@ fn test_checkout_cli_run_rejects_mismatched_host_before_network() {
             "host 'ghe.example.com' does not match remote 'origin' host 'github.com'",
         ));
 }
+
+#[test]
+fn test_auth_setup_detects_remote_and_prints_instructions() {
+    if !jj_available() {
+        return;
+    }
+    let repo_dir = TempDir::new().expect("create temp dir");
+    run_cmd("jj", &["git", "init", "--colocate"], repo_dir.path());
+    run_cmd(
+        "jj",
+        &[
+            "git",
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/repo.git",
+        ],
+        repo_dir.path(),
+    );
+
+    jjpr()
+        .current_dir(repo_dir.path())
+        .args(["auth", "setup"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Detected forge: GitHub (from remote 'origin')",
+        ))
+        .stdout(predicate::str::contains("GitHub authentication options"));
+}
+
+#[test]
+fn test_config_init_repo_writes_repo_config() {
+    if !jj_available() {
+        return;
+    }
+    let repo_dir = TempDir::new().expect("create temp dir");
+    run_cmd("jj", &["git", "init", "--colocate"], repo_dir.path());
+
+    jjpr()
+        .current_dir(repo_dir.path())
+        .args(["config", "init", "--repo"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Created repo config"));
+    assert!(repo_dir.path().join(".jj").join("jjpr.toml").exists());
+}
+
+#[test]
+fn test_merge_outside_repo_fails_rather_than_succeeding() {
+    let dir = TempDir::new().expect("create temp dir");
+    jjpr()
+        .current_dir(dir.path())
+        .args(["merge", "--no-fetch"])
+        .assert()
+        .failure();
+}

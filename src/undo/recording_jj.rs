@@ -207,16 +207,17 @@ mod tests {
 
     use super::RecordingJj;
     use crate::jj::Jj;
-    use crate::jj::types::{Bookmark, GitRemote, LogEntry};
+    use crate::jj::types::{Bookmark, BookmarkInventory, CheckoutBookmark, GitRemote, LogEntry};
     use crate::undo::journal::Journal;
     use crate::undo::recorder::Recorder;
     use crate::undo::recorder::tests::{FakeRepo, meta};
 
-    /// Answers the snapshot question as told and records restores.
+    /// Answers the snapshot question as told and records restores and forwarded calls.
     #[derive(Default)]
     struct Plain {
         moved: bool,
         restored: Mutex<Vec<String>>,
+        forwarded: Mutex<Vec<String>>,
     }
 
     impl Jj for Plain {
@@ -260,6 +261,101 @@ mod tests {
         fn is_conflicted(&self, _: &str) -> Result<bool> {
             Ok(false)
         }
+        fn git_root(&self) -> Result<std::path::PathBuf> {
+            self.forwarded.lock().unwrap().push("git_root".into());
+            Ok(std::path::PathBuf::from("/fake/.git"))
+        }
+        fn git_fetch_ref(
+            &self,
+            _: &std::path::Path,
+            remote: &str,
+            src: &str,
+            dst: &str,
+        ) -> Result<()> {
+            self.forwarded
+                .lock()
+                .unwrap()
+                .push(format!("fetch:{remote}:{src}:{dst}"));
+            Ok(())
+        }
+        fn git_delete_ref(&self, _: &std::path::Path, ref_name: &str) -> Result<()> {
+            self.forwarded
+                .lock()
+                .unwrap()
+                .push(format!("del:{ref_name}"));
+            Ok(())
+        }
+        fn git_update_ref(
+            &self,
+            _: &std::path::Path,
+            ref_name: &str,
+            commit_id: &str,
+        ) -> Result<()> {
+            self.forwarded
+                .lock()
+                .unwrap()
+                .push(format!("upd:{ref_name}:{commit_id}"));
+            Ok(())
+        }
+        fn git_import(&self) -> Result<()> {
+            self.forwarded.lock().unwrap().push("import".into());
+            Ok(())
+        }
+        fn git_import_for_bookmark(&self, bookmark: &str) -> Result<()> {
+            self.forwarded
+                .lock()
+                .unwrap()
+                .push(format!("import_bm:{bookmark}"));
+            Ok(())
+        }
+        fn list_all_local_bookmarks(&self) -> Result<Vec<Bookmark>> {
+            self.forwarded.lock().unwrap().push("list_all".into());
+            Ok(vec![Bookmark {
+                name: "b1".into(),
+                commit_id: "c1".into(),
+                change_id: "ch1".into(),
+                has_remote: false,
+                is_synced: false,
+            }])
+        }
+        fn checkout_bookmark_inventory(&self) -> Result<BookmarkInventory> {
+            self.forwarded.lock().unwrap().push("inv".into());
+            Ok(BookmarkInventory {
+                bookmarks: vec![CheckoutBookmark {
+                    bookmark: Bookmark {
+                        name: "b1".into(),
+                        commit_id: "c1".into(),
+                        change_id: "ch1".into(),
+                        has_remote: false,
+                        is_synced: false,
+                    },
+                    remotes: vec![],
+                }],
+                conflicted: vec!["conf".into()],
+            })
+        }
+        fn resolve_revision(&self, revset: &str) -> Result<Option<String>> {
+            self.forwarded.lock().unwrap().push(format!("res:{revset}"));
+            Ok(Some("resolved123".into()))
+        }
+        fn create_bookmark(&self, name: &str, revset: &str) -> Result<()> {
+            self.forwarded
+                .lock()
+                .unwrap()
+                .push(format!("create:{name}:{revset}"));
+            Ok(())
+        }
+        fn track_bookmark(&self, name: &str, remote: &str) -> Result<()> {
+            self.forwarded
+                .lock()
+                .unwrap()
+                .push(format!("track:{name}:{remote}"));
+            Ok(())
+        }
+        fn new_working_copy(&self, revset: &str) -> Result<()> {
+            self.forwarded.lock().unwrap().push(format!("new:{revset}"));
+            Ok(())
+        }
     }
 
     /// Implements only what the trait requires.
@@ -270,7 +366,16 @@ mod tests {
             Ok(())
         }
         fn get_my_bookmarks(&self) -> Result<Vec<Bookmark>> {
-            Ok(vec![])
+            Ok(vec![Bookmark {
+                name: "mine".into(),
+                commit_id: "c1".into(),
+                change_id: "ch1".into(),
+                has_remote: false,
+                is_synced: false,
+            }])
+        }
+        fn stale_bookmarks(&self) -> Vec<String> {
+            vec!["stale".into()]
         }
         fn get_changes_to_commit(&self, _: &str) -> Result<Vec<LogEntry>> {
             Ok(vec![])
@@ -333,6 +438,70 @@ mod tests {
         jj.restore_operation_keeping_working_copy("op_before")
             .unwrap();
         assert_eq!(*jj.inner.restored.lock().unwrap(), vec!["op_before"]);
+    }
+
+    #[test]
+    fn jj_trait_checkout_defaults_fail_or_delegate() {
+        let p = std::path::Path::new("/tmp/g");
+        assert!(Bare.git_root().is_err());
+        assert!(Bare.git_fetch_ref(p, "origin", "a", "b").is_err());
+        assert!(Bare.git_delete_ref(p, "r").is_err());
+        assert!(Bare.git_update_ref(p, "r", "c").is_err());
+        assert!(Bare.git_import().is_err());
+        assert!(Bare.resolve_revision("@").is_err());
+        assert!(Bare.create_bookmark("b", "@").is_err());
+        assert!(Bare.track_bookmark("b", "origin").is_err());
+        assert!(Bare.new_working_copy("@").is_err());
+
+        let all = Bare.list_all_local_bookmarks().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].name, "mine");
+
+        let inv = Bare.checkout_bookmark_inventory().unwrap();
+        assert_eq!(inv.bookmarks.len(), 1);
+        assert_eq!(inv.bookmarks[0].bookmark.name, "mine");
+        assert_eq!(inv.conflicted, vec!["stale"]);
+    }
+
+    #[test]
+    fn recording_jj_forwards_all_checkout_methods_to_inner() {
+        let (_dir, jj) = recording(Plain::default());
+        let p = std::path::Path::new("/fake/.git");
+        assert_eq!(jj.git_root().unwrap(), p);
+        jj.git_fetch_ref(p, "origin", "src", "dst").unwrap();
+        jj.git_delete_ref(p, "refs/tmp").unwrap();
+        jj.git_update_ref(p, "refs/r", "abc").unwrap();
+        jj.git_import().unwrap();
+        jj.git_import_for_bookmark("feat").unwrap();
+        assert_eq!(jj.list_all_local_bookmarks().unwrap().len(), 1);
+        let inv = jj.checkout_bookmark_inventory().unwrap();
+        assert_eq!(inv.bookmarks.len(), 1);
+        assert_eq!(inv.conflicted, vec!["conf"]);
+        assert_eq!(
+            jj.resolve_revision("rev").unwrap().as_deref(),
+            Some("resolved123")
+        );
+        jj.create_bookmark("b", "c").unwrap();
+        jj.track_bookmark("b", "origin").unwrap();
+        jj.new_working_copy("b").unwrap();
+
+        assert_eq!(
+            *jj.inner.forwarded.lock().unwrap(),
+            vec![
+                "git_root",
+                "fetch:origin:src:dst",
+                "del:refs/tmp",
+                "upd:refs/r:abc",
+                "import",
+                "import_bm:feat",
+                "list_all",
+                "inv",
+                "res:rev",
+                "create:b:c",
+                "track:b:origin",
+                "new:b",
+            ]
+        );
     }
 
     fn fn_names(source: &str) -> BTreeSet<&str> {

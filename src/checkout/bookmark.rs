@@ -8,19 +8,10 @@ use crate::jj::types::BookmarkInventory;
 
 /// Validate that `name` is safe and legal as a git/jj branch/bookmark name.
 pub fn is_valid_bookmark_name(name: &str) -> bool {
-    if name.is_empty()
-        || name == "."
-        || (name.len() == 2 && has_double_dot(name))
-        || name == "@"
-        || name == "HEAD"
-        || name.starts_with("refs/")
-    {
+    if name == "@" || name == "HEAD" || name.starts_with("refs/") || name.starts_with('-') {
         return false;
     }
-    if name.starts_with(['-', '/', '.']) || name.ends_with(['/', '.']) || name.ends_with(".lock") {
-        return false;
-    }
-    if name.contains("//") || has_double_dot(name) || name.contains("@{") {
+    if has_double_dot(name) || name.contains("@{") {
         return false;
     }
     if name.chars().any(|c| {
@@ -31,12 +22,20 @@ pub fn is_valid_bookmark_name(name: &str) -> bool {
     }) {
         return false;
     }
+    // Covers empty names, leading/trailing/consecutive `/`, `.` / `..` / hidden
+    // or dot-suffixed path components, and `.lock` components.
     name.split('/').all(|part| {
         !part.is_empty()
             && !part.starts_with('.')
             && !part.ends_with('.')
             && !part.ends_with(".lock")
     })
+}
+
+fn has_double_dot(s: &str) -> bool {
+    s.as_bytes()
+        .windows(2)
+        .any(|w| w[0] == b'.' && w[1] == b'.')
 }
 
 fn is_invisible_or_bidi_format(c: char) -> bool {
@@ -49,12 +48,6 @@ fn is_invisible_or_bidi_format(c: char) -> bool {
             | '\u{2066}'..='\u{2069}'
             | '\u{FEFF}'
     )
-}
-
-fn has_double_dot(s: &str) -> bool {
-    s.as_bytes()
-        .windows(2)
-        .any(|w| w[0] == b'.' && w[1] == b'.')
 }
 
 /// Compare a full SHA against a short jj commit id (or two equal ids).
@@ -486,6 +479,67 @@ mod tests {
                 track_remote: false,
             }
         );
+    }
+
+    #[test]
+    fn bookmark_name_validation_covers_all_illegal_forms_and_valid_dots() {
+        for valid in ["feat/v1.0", "a.b", "fix_1-2", "release/2026.12"] {
+            assert!(is_valid_bookmark_name(valid), "expected valid: {valid:?}");
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "@",
+            "HEAD",
+            "refs/heads/main",
+            "-flag",
+            "/leading",
+            "trailing/",
+            "a//b",
+            "a..b",
+            "a@{0}",
+            "a\x07b",
+            "a b",
+            "a/.hidden",
+            "a./b",
+            "a/b.lock",
+            "a.lock/b",
+        ] {
+            assert!(
+                !is_valid_bookmark_name(invalid),
+                "expected invalid: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_remote_tracking_reuses_same_commit_and_refuses_different_commit() {
+        let p = pr(20, "feat/unknown-remote", Some(1), Some(1));
+        let inv_unknown = BookmarkInventory {
+            bookmarks: vec![CheckoutBookmark {
+                bookmark: Bookmark {
+                    name: "feat/unknown-remote".to_string(),
+                    commit_id: "111111111111".to_string(),
+                    change_id: "chg".to_string(),
+                    has_remote: true,
+                    is_synced: true,
+                },
+                remotes: vec![],
+            }],
+            conflicted: vec![],
+        };
+        assert_eq!(
+            choose_bookmark_name(None, &ctx(&p, true), &inv_unknown, "111111111111").unwrap(),
+            BookmarkChoice {
+                name: "feat/unknown-remote".to_string(),
+                action: BookmarkAction::Reuse,
+                track_remote: true,
+            }
+        );
+        let err =
+            choose_bookmark_name(None, &ctx(&p, true), &inv_unknown, "222222222222").unwrap_err();
+        assert!(err.to_string().contains("unknown remote"), "{err}");
     }
 
     proptest! {

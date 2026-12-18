@@ -327,4 +327,18 @@ mod tests {
             deserialize_reviewer_logins(NoneDeserializer).expect("none visitor returns empty");
         assert!(logins.is_empty());
     }
+
+    #[test]
+    fn pull_request_ref_deserializes_positive_repo_id_and_rejects_zero() {
+        let zero_nested: PullRequestRef =
+            serde_json::from_str(r#"{"ref":"a","repo":{"id":0}}"#).unwrap();
+        assert_eq!(zero_nested.repo_id, None);
+
+        let positive_flat: PullRequestRef =
+            serde_json::from_str(r#"{"ref":"a","repo_id":42}"#).unwrap();
+        assert_eq!(positive_flat.repo_id, Some(42));
+
+        let zero_flat: PullRequestRef = serde_json::from_str(r#"{"ref":"a","repo_id":0}"#).unwrap();
+        assert_eq!(zero_flat.repo_id, None);
+    }
 }

@@ -919,3 +919,19 @@ fn checkout_updates_tracked_synced_bookmark_cleanly_on_force_push() {
     assert_eq!(tracked_commit, tracked_sha2);
     assert!(repo.path().join("t2.txt").exists());
 }
+
+#[test]
+fn git_root_uses_jj_git_root_without_parent_dir_traversal() {
+    if !common::jj_available() {
+        return;
+    }
+    let repo = common::JjTestRepo::new();
+    let root = repo.runner().git_root().unwrap();
+    assert!(
+        !root
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "expected clean path from `jj git root`, got {}",
+        root.display()
+    );
+}
