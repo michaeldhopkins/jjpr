@@ -49,6 +49,7 @@ pub trait ForgeTestDriver: Send + Sync {
     /// Open a PR/MR for an already-pushed `head` branch targeting `base`.
     /// Returns its number.
     fn open_request(&self, head: &str, base: &str, title: &str) -> u64;
+    fn request_url(&self, number: u64) -> String;
     fn find_request_by_head(&self, head: &str) -> Option<u64>;
     fn request_head_sha(&self, number: u64) -> String;
     fn request_base(&self, number: u64) -> String;

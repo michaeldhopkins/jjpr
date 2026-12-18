@@ -618,3 +618,385 @@ fn rate_limit_headers_are_read_from_each_real_forge() {
         }
     }
 }
+
+fn verify_checked_out(
+    ctx: &ForgeE2eContext,
+    bookmark: &str,
+    expected_sha: &str,
+    expected_file: &str,
+    name: &str,
+) {
+    let target = ctx
+        .run_jj(&[
+            "log",
+            "--no-graph",
+            "-r",
+            &format!("bookmarks(exact:{bookmark:?})"),
+            "-T",
+            "commit_id",
+        ])
+        .trim()
+        .to_string();
+    assert_eq!(
+        target, expected_sha,
+        "{name}: bookmark '{bookmark}' must point to PR head"
+    );
+    let parent_bm = ctx
+        .run_jj(&[
+            "log",
+            "--no-graph",
+            "-r",
+            "@-",
+            "-T",
+            "local_bookmarks.map(|b| b.name()).join(\",\")",
+        ])
+        .trim()
+        .to_string();
+    assert!(
+        parent_bm.split(',').any(|b| b == bookmark),
+        "{name}: working copy @ should sit on '{bookmark}', got @- bookmarks '{parent_bm}'"
+    );
+    assert!(
+        ctx.repo_path.join(expected_file).exists(),
+        "{name}: expected file '{expected_file}' in working copy after checkout"
+    );
+}
+
+#[test]
+fn checkout_pr_by_number_and_url_all_forges() {
+    let drivers = configured_drivers();
+    if drivers.is_empty() {
+        return;
+    }
+    if !forge_e2e_harness::tool_available("jj") || !forge_e2e_harness::tool_available("git") {
+        return;
+    }
+
+    for driver in drivers {
+        let name = driver.name();
+        eprintln!("=== checkout e2e: {name} ===");
+
+        // Clone the local checkout BEFORE the author pushes the PR branches so
+        // it does not already have them in refs/remotes/origin/*.
+        let ctx_local = ForgeE2eContext::new(driver.boxed());
+        let ctx_author = ForgeE2eContext::new(driver);
+
+        ctx_author.commit_bookmark(
+            "co1",
+            "co1.txt",
+            &format!("checkout one {}", ctx_author.prefix),
+        );
+        ctx_author.push("co1");
+        let head1 = ctx_author.prefixed("co1");
+        let pr1 = ctx_author.driver.open_request(
+            &head1,
+            "main",
+            &format!("co one {}", ctx_author.prefix),
+        );
+        let sha1 = ctx_author.driver.request_head_sha(pr1);
+
+        ctx_author.run_jj(&["new", "main"]);
+        ctx_author.commit_bookmark(
+            "co2",
+            "co2.txt",
+            &format!("checkout two {}", ctx_author.prefix),
+        );
+        ctx_author.push("co2");
+        let head2 = ctx_author.prefixed("co2");
+        let pr2 = ctx_author.driver.open_request(
+            &head2,
+            "main",
+            &format!("co two {}", ctx_author.prefix),
+        );
+        let sha2 = ctx_author.driver.request_head_sha(pr2);
+        let url2 = ctx_author.driver.request_url(pr2);
+
+        let out = ctx_local.run_jjpr(&["checkout", &pr1.to_string()]);
+        assert!(
+            out.status.success(),
+            "{name}: checkout by number failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        verify_checked_out(
+            &ctx_local,
+            &head1,
+            &sha1,
+            &ctx_author.prefixed("co1.txt"),
+            name,
+        );
+
+        let out = ctx_local.run_jjpr(&["checkout", &url2]);
+        assert!(
+            out.status.success(),
+            "{name}: checkout by URL failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        verify_checked_out(
+            &ctx_local,
+            &head2,
+            &sha2,
+            &ctx_author.prefixed("co2.txt"),
+            name,
+        );
+
+        // Merge PR1 and delete its remote branch, then check it out via
+        // refs/pull/N/head (or merge-requests/N/head) and verify `jj git fetch`
+        // preserves the local bookmark.
+        ctx_author.driver.admin_squash_deleting_branch(pr1);
+        ctx_local.run_jj(&["bookmark", "forget", &head1]);
+        ctx_local.run_jj(&["git", "fetch"]);
+        let merged_bm = ctx_local.prefixed("merged-co1");
+        let out = ctx_local.run_jjpr(&["checkout", &pr1.to_string(), "--bookmark", &merged_bm]);
+        assert!(
+            out.status.success(),
+            "{name}: checkout merged/deleted-branch PR failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        verify_checked_out(
+            &ctx_local,
+            &merged_bm,
+            &sha1,
+            &ctx_author.prefixed("co1.txt"),
+            name,
+        );
+        ctx_local.run_jj(&["git", "fetch"]);
+        let still_there = ctx_local.run_jj(&["bookmark", "list", &merged_bm]);
+        assert!(
+            still_there.contains(&merged_bm),
+            "{name}: bookmark '{merged_bm}' should survive subsequent jj git fetch: {still_there}"
+        );
+
+        eprintln!("=== {name}: checkout OK ===");
+    }
+}
+
+/// Optional fork-PR e2e test: requires account B's token in
+/// `JJPR_E2E_GITHUB_TOKEN_B` / `JJPR_E2E_GITLAB_TOKEN_B` /
+/// `JJPR_E2E_FORGEJO_TOKEN_B` (per `forge-e2e-testing`). Skips with a printed
+/// notice when B's token is not configured.
+#[test]
+fn checkout_fork_pr_when_second_account_configured() {
+    let drivers = configured_drivers();
+    if drivers.is_empty() {
+        return;
+    }
+    if !forge_e2e_harness::tool_available("jj") || !forge_e2e_harness::tool_available("git") {
+        return;
+    }
+
+    for driver in drivers {
+        let name = driver.name();
+        let (env_var, default_owner) = match name {
+            "github" => ("JJPR_E2E_GITHUB_TOKEN_B", "michaeldhopkins2"),
+            "gitlab" => ("JJPR_E2E_GITLAB_TOKEN_B", "michaeldhopkinsseconduser"),
+            _ => ("JJPR_E2E_FORGEJO_TOKEN_B", "michaeldhopkinsotheruser"),
+        };
+        let Ok(token_b) = std::env::var(env_var).map(|v| v.trim().to_string()) else {
+            eprintln!("Skipping {name} fork e2e ({env_var} unset)");
+            continue;
+        };
+        if token_b.is_empty() {
+            eprintln!("Skipping {name} fork e2e ({env_var} empty)");
+            continue;
+        }
+        let fork_owner =
+            std::env::var(format!("JJPR_E2E_{}_FORK_OWNER", name.to_ascii_uppercase()))
+                .unwrap_or_else(|_| default_owner.to_string());
+
+        eprintln!("=== checkout fork e2e: {name} ({fork_owner}) ===");
+        let ctx_local = ForgeE2eContext::new(driver);
+        let branch = ctx_local.prefixed("forkco");
+        let file = ctx_local.prefixed("fork.txt");
+        let pr_num = open_fork_pr_for_test(
+            name,
+            &*ctx_local.driver,
+            &fork_owner,
+            &token_b,
+            &branch,
+            &file,
+            &format!("fork checkout {}", ctx_local.prefix),
+        );
+        let sha = ctx_local.driver.request_head_sha(pr_num);
+        let expected_bm = format!("pr-{pr_num}");
+
+        let out = ctx_local.run_jjpr(&["checkout", &pr_num.to_string()]);
+        assert!(
+            out.status.success(),
+            "{name}: checkout fork PR failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        verify_checked_out(&ctx_local, &expected_bm, &sha, &file, name);
+        let branch_bm = ctx_local.run_jj(&["bookmark", "list", &branch]);
+        assert!(
+            branch_bm.trim().is_empty(),
+            "{name}: fork branch name '{branch}' must not be created: {branch_bm}"
+        );
+        ctx_local.run_jj(&["git", "fetch"]);
+        let still_there = ctx_local.run_jj(&["bookmark", "list", &expected_bm]);
+        assert!(
+            still_there.contains(&expected_bm),
+            "{name}: fork bookmark '{expected_bm}' should survive jj git fetch: {still_there}"
+        );
+
+        cleanup_fork_branch(name, &fork_owner, &token_b, &branch);
+        eprintln!("=== {name}: fork checkout OK ===");
+    }
+}
+
+fn open_fork_pr_for_test(
+    forge_name: &str,
+    driver: &dyn ForgeTestDriver,
+    fork_owner: &str,
+    token_b: &str,
+    branch: &str,
+    file: &str,
+    title: &str,
+) -> u64 {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let fork_url = match forge_name {
+        "github" => format!("https://github.com/{fork_owner}/{REPO}.git"),
+        "gitlab" => format!("https://gitlab.com/{fork_owner}/{REPO}.git"),
+        _ => format!("https://codeberg.org/{fork_owner}/{REPO}.git"),
+    };
+    let git_user = match forge_name {
+        "github" => "x-access-token",
+        "gitlab" => "oauth2",
+        _ => fork_owner,
+    };
+    let upstream_url = driver.clone_url();
+
+    let git = |dir: &std::path::Path, args: &[&str], pass_env: Option<&str>| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args([
+            "-c",
+            "user.name=Fork Tester",
+            "-c",
+            "user.email=fork@example.com",
+        ]);
+        if let Some(tok) = pass_env {
+            cmd.args([
+                "-c",
+                "credential.helper=",
+                "-c",
+                "credential.helper=!f() { echo username=\"$JJPR_E2E_GIT_USER\"; echo password=\"$JJPR_E2E_GIT_PASS\"; }; f",
+            ])
+            .env("JJPR_E2E_GIT_USER", git_user)
+            .env("JJPR_E2E_GIT_PASS", tok);
+        }
+        let out = cmd.args(args).current_dir(dir).output().expect("run git");
+        assert!(
+            out.status.success(),
+            "git {} failed: {}",
+            args.first().copied().unwrap_or(""),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    git(tmp.path(), &["clone", "-q", &upstream_url, "work"], None);
+    let work = tmp.path().join("work");
+    git(&work, &["checkout", "-q", "-b", branch], None);
+    std::fs::write(work.join(file), format!("{file}\n")).expect("write");
+    git(&work, &["add", file], None);
+    git(&work, &["commit", "-q", "-m", title], None);
+    git(
+        &work,
+        &[
+            "push",
+            "-q",
+            &fork_url,
+            &format!("HEAD:refs/heads/{branch}"),
+        ],
+        Some(token_b),
+    );
+
+    let (api_url, auth_header, body) = match forge_name {
+        "github" => (
+            format!("https://api.github.com/repos/{OWNER}/{REPO}/pulls"),
+            format!("Bearer {token_b}"),
+            serde_json::json!({
+                "title": title,
+                "head": format!("{fork_owner}:{branch}"),
+                "base": "main",
+                "body": "e2e fork fixture",
+            }),
+        ),
+        "gitlab" => {
+            let enc_fork = format!("{fork_owner}%2F{REPO}");
+            let enc_up = format!("{OWNER}%2F{REPO}");
+            let up: serde_json::Value =
+                ureq::get(&format!("https://gitlab.com/api/v4/projects/{enc_up}"))
+                    .header("Authorization", &format!("Bearer {token_b}"))
+                    .call()
+                    .expect("upstream project")
+                    .into_body()
+                    .read_json()
+                    .expect("json");
+            let target_id = up["id"].as_u64().expect("target project id");
+            (
+                format!("https://gitlab.com/api/v4/projects/{enc_fork}/merge_requests"),
+                format!("Bearer {token_b}"),
+                serde_json::json!({
+                    "title": title,
+                    "source_branch": branch,
+                    "target_branch": "main",
+                    "target_project_id": target_id,
+                    "description": "e2e fork fixture",
+                }),
+            )
+        }
+        _ => (
+            format!("https://codeberg.org/api/v1/repos/{OWNER}/{REPO}/pulls"),
+            format!("token {token_b}"),
+            serde_json::json!({
+                "title": title,
+                "head": format!("{fork_owner}:{branch}"),
+                "base": "main",
+                "body": "e2e fork fixture",
+            }),
+        ),
+    };
+
+    let created: serde_json::Value = ureq::post(&api_url)
+        .header("Authorization", &auth_header)
+        .header("User-Agent", "jjpr-e2e")
+        .send_json(&body)
+        .expect("create fork PR")
+        .into_body()
+        .read_json()
+        .expect("json");
+    let num_key = if forge_name == "gitlab" {
+        "iid"
+    } else {
+        "number"
+    };
+    created[num_key].as_u64().expect("fork PR number")
+}
+
+fn cleanup_fork_branch(forge_name: &str, fork_owner: &str, token_b: &str, branch: &str) {
+    match forge_name {
+        "github" => {
+            let _ = ureq::delete(&format!(
+                "https://api.github.com/repos/{fork_owner}/{REPO}/git/refs/heads/{branch}"
+            ))
+            .header("Authorization", &format!("Bearer {token_b}"))
+            .header("User-Agent", "jjpr-e2e")
+            .call();
+        }
+        "gitlab" => {
+            let enc_fork = format!("{fork_owner}%2F{REPO}");
+            let _ = ureq::delete(&format!(
+                "https://gitlab.com/api/v4/projects/{enc_fork}/repository/branches/{branch}"
+            ))
+            .header("Authorization", &format!("Bearer {token_b}"))
+            .call();
+        }
+        _ => {
+            let _ = ureq::delete(&format!(
+                "https://codeberg.org/api/v1/repos/{fork_owner}/{REPO}/branches/{branch}"
+            ))
+            .header("Authorization", &format!("token {token_b}"))
+            .call();
+        }
+    }
+}

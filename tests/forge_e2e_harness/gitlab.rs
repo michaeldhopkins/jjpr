@@ -82,6 +82,10 @@ impl ForgeTestDriver for GitLabDriver {
             .unwrap_or_else(|| panic!("create MR failed: {v}"))
     }
 
+    fn request_url(&self, number: u64) -> String {
+        format!("https://gitlab.com/{OWNER}/{REPO}/-/merge_requests/{number}")
+    }
+
     fn find_request_by_head(&self, head: &str) -> Option<u64> {
         let mrs = api(&format!(
             "projects/{}/merge_requests?source_branch={head}&state=all",

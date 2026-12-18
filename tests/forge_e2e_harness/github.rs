@@ -15,6 +15,7 @@ pub fn available() -> bool {
             .args(["auth", "status"])
             .output()
             .is_ok_and(|o| o.status.success())
+        && jjpr::forge::token::resolve_token(jjpr::forge::ForgeKind::GitHub, None, None).is_ok()
 }
 
 fn repo_slug() -> String {
@@ -91,6 +92,10 @@ impl ForgeTestDriver for GitHubDriver {
             "e2e fixture",
         ]);
         self.find_request_by_head(head).expect("PR just created")
+    }
+
+    fn request_url(&self, number: u64) -> String {
+        format!("https://github.com/{OWNER}/{REPO}/pull/{number}")
     }
 
     fn find_request_by_head(&self, head: &str) -> Option<u64> {
@@ -284,9 +289,16 @@ impl ForgeTestDriver for GitHubDriver {
 /// List repo rulesets and delete those whose name matches `pred`.
 fn delete_rulesets_where(pred: impl Fn(&str) -> bool) {
     let slug = repo_slug();
-    let Ok(rulesets) =
-        serde_json::from_str::<Vec<Value>>(&gh(&["api", &format!("repos/{slug}/rulesets")]))
+    let Ok(out) = Command::new("gh")
+        .args(["api", &format!("repos/{slug}/rulesets")])
+        .output()
     else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let Ok(rulesets) = serde_json::from_slice::<Vec<Value>>(&out.stdout) else {
         return;
     };
     for rs in &rulesets {

@@ -64,6 +64,10 @@ impl ForgeTestDriver for ForgejoDriver {
             .unwrap_or_else(|| panic!("create PR failed: {v}"))
     }
 
+    fn request_url(&self, number: u64) -> String {
+        format!("https://codeberg.org/{OWNER}/{REPO}/pulls/{number}")
+    }
+
     fn find_request_by_head(&self, head: &str) -> Option<u64> {
         let v = req("GET", &repo_path("pulls?state=all&limit=50"), None);
         v.as_array()?

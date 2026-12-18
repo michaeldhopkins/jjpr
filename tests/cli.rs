@@ -500,5 +500,54 @@ fn an_unknown_command_lists_the_real_ones() {
         .code(2)
         .stderr(predicate::str::contains("unrecognized subcommand 'list'"))
         .stderr(predicate::str::contains("jjpr's commands:\n  submit"))
+        .stderr(predicate::str::contains("  checkout "))
         .stderr(predicate::str::contains("  undo    "));
+}
+
+#[test]
+fn test_help_shows_checkout_command() {
+    jjpr()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("checkout"));
+}
+
+#[test]
+fn test_checkout_help() {
+    jjpr()
+        .args(["checkout", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Check out a pull request"))
+        .stdout(predicate::str::contains("refs/pull/<N>/head"))
+        .stdout(predicate::str::contains("refs/merge-requests/<N>/head"))
+        .stdout(predicate::str::contains("--bookmark"))
+        .stdout(predicate::str::contains("--remote"))
+        .stdout(predicate::str::contains("--dry-run"));
+}
+
+#[test]
+fn test_checkout_rejects_no_fetch() {
+    jjpr()
+        .args(["checkout", "42", "--no-fetch"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--no-fetch"));
+}
+
+#[test]
+fn test_checkout_rejects_invalid_pr_ref() {
+    for bad in [
+        "0",
+        "not-a-pr",
+        "https://github.com/owner/repo/issues/42",
+        "https://user:pass@github.com/owner/repo/pull/42",
+    ] {
+        jjpr()
+            .args(["checkout", bad])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("invalid PR reference"));
+    }
 }
