@@ -329,6 +329,10 @@ impl Jj for JjRunner {
         self.do_git_delete_ref(git_dir, ref_name)
     }
 
+    fn git_update_ref(&self, git_dir: &Path, ref_name: &str, commit_id: &str) -> Result<()> {
+        self.do_git_update_ref(git_dir, ref_name, commit_id)
+    }
+
     fn git_import(&self) -> Result<()> {
         self.do_git_import()
     }

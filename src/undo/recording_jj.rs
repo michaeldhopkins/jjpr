@@ -169,6 +169,9 @@ impl<J: Jj> Jj for RecordingJj<J> {
     fn git_delete_ref(&self, git_dir: &Path, ref_name: &str) -> Result<()> {
         self.inner.git_delete_ref(git_dir, ref_name)
     }
+    fn git_update_ref(&self, git_dir: &Path, ref_name: &str, commit_id: &str) -> Result<()> {
+        self.inner.git_update_ref(git_dir, ref_name, commit_id)
+    }
     fn git_import(&self) -> Result<()> {
         self.inner.git_import()
     }

@@ -80,6 +80,13 @@ impl Jj for MockJj {
         self.calls.lock().unwrap().push(format!("del:{ref_name}"));
         Ok(())
     }
+    fn git_update_ref(&self, _: &Path, ref_name: &str, commit_id: &str) -> Result<()> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("update:{ref_name}:{commit_id}"));
+        Ok(())
+    }
     fn git_import(&self) -> Result<()> {
         self.calls.lock().unwrap().push("import".to_string());
         Ok(())
@@ -178,11 +185,14 @@ fn checkout_works_across_github_gitlab_and_forgejo_http_payloads() {
         },
     )
     .unwrap();
+    assert!(jj_gh.log().iter().any(|l| {
+        l.starts_with("fetch:origin:refs/pull/11/head:refs/remotes/jjpr-checkout/tmp-11-")
+    }));
     assert!(
         jj_gh
             .log()
             .iter()
-            .any(|l| l == "fetch:origin:refs/pull/11/head:refs/remotes/origin/feat-gh")
+            .any(|l| l == "update:refs/remotes/origin/feat-gh:1111111aaaa")
     );
     assert!(jj_gh.log().iter().any(|l| l == "track:feat-gh:origin"));
 
@@ -219,7 +229,10 @@ fn checkout_works_across_github_gitlab_and_forgejo_http_payloads() {
             .iter()
             .any(|l| l == r#"create:pr-22:"2222222bbbb""#)
     );
+}
 
+#[test]
+fn checkout_works_for_forgejo_http_payload() {
     let fj_body = r#"{"number":33,"html_url":"https://codeberg.org/o/r/pulls/33","title":"FJ",
         "state":"open","merged":false,
         "base":{"ref":"main","repo_id":10,"repo":{"id":10}},
@@ -245,11 +258,14 @@ fn checkout_works_across_github_gitlab_and_forgejo_http_payloads() {
         },
     )
     .unwrap();
+    assert!(jj_fj.log().iter().any(|l| {
+        l.starts_with("fetch:origin:refs/pull/33/head:refs/remotes/jjpr-checkout/tmp-33-")
+    }));
     assert!(
         jj_fj
             .log()
             .iter()
-            .any(|l| l == "fetch:origin:refs/pull/33/head:refs/remotes/origin/feat-fj")
+            .any(|l| l == "update:refs/remotes/origin/feat-fj:3333333cccc")
     );
     assert!(jj_fj.log().iter().any(|l| l == "track:feat-fj:origin"));
 }

@@ -124,8 +124,8 @@ pub fn run_with_forge(
     let origin = classify_pr_origin(&pr);
     if origin == PrOrigin::Unknown {
         anyhow::bail!(
-            "{} {} does not expose both head and base repository IDs (for example, from a \
-             deleted fork); cannot verify whether it is a same-repo or fork {}",
+            "{} {} does not expose its target repository ID; \
+             cannot verify whether it is a same-repo or fork {}",
             forge_kind.request_abbreviation(),
             forge_kind.format_ref(pr.number),
             forge_kind.request_noun(),
@@ -164,19 +164,16 @@ pub fn run_with_forge(
     }
 
     let git_dir = jj.git_root()?;
-    let final_name = if track_remote {
-        checkout_tracked(jj, &git_dir, remote_name, &src_ref, &choice, head_sha)?
-    } else {
-        checkout_via_temp_ref(
-            jj,
-            &git_dir,
-            remote_name,
-            &src_ref,
-            pr.number,
-            &choice,
-            head_sha,
-        )?
+    let target = VerifiedCheckoutTarget {
+        git_dir: &git_dir,
+        remote_name,
+        src_ref: &src_ref,
+        pr_number: pr.number,
+        choice: &choice,
+        track_remote,
+        expected_sha: head_sha,
     };
+    let final_name = checkout_via_verified_temp_ref(jj, target)?;
 
     jj.new_working_copy(&revset::symbol(&final_name))?;
     print_summary(forge_kind, &pr, &final_name, track_remote, remote_name);
@@ -218,23 +215,6 @@ fn verify_fetched_commit(
     Ok(commit_id)
 }
 
-fn checkout_tracked(
-    jj: &dyn Jj,
-    git_dir: &Path,
-    remote_name: &str,
-    src_ref: &str,
-    choice: &BookmarkChoice,
-    expected_sha: &str,
-) -> Result<String> {
-    let dst_ref = format!("refs/remotes/{remote_name}/{}", choice.name);
-    jj.git_fetch_ref(git_dir, remote_name, src_ref, &dst_ref)?;
-    jj.git_import()?;
-    let target_revset = revset::remote_bookmark_target(&choice.name, remote_name);
-    verify_fetched_commit(jj, &target_revset, expected_sha, remote_name, src_ref)?;
-    jj.track_bookmark(&choice.name, remote_name)?;
-    Ok(choice.name.clone())
-}
-
 struct TempRefGuard<'a> {
     jj: &'a dyn Jj,
     git_dir: &'a Path,
@@ -242,7 +222,7 @@ struct TempRefGuard<'a> {
     active: bool,
 }
 
-impl<'a> TempRefGuard<'a> {
+impl TempRefGuard<'_> {
     fn cleanup(mut self) -> Result<()> {
         self.active = false;
         self.jj.git_delete_ref(self.git_dir, &self.ref_name)?;
@@ -260,15 +240,31 @@ impl Drop for TempRefGuard<'_> {
     }
 }
 
-fn checkout_via_temp_ref(
-    jj: &dyn Jj,
-    git_dir: &Path,
-    remote_name: &str,
-    src_ref: &str,
+struct VerifiedCheckoutTarget<'a> {
+    git_dir: &'a Path,
+    remote_name: &'a str,
+    src_ref: &'a str,
     pr_number: u64,
-    choice: &BookmarkChoice,
-    expected_sha: &str,
+    choice: &'a BookmarkChoice,
+    track_remote: bool,
+    expected_sha: &'a str,
+}
+
+/// Fetch `src_ref` into an isolated temporary ref and verify its SHA before
+/// touching any tracked remote ref or local bookmark.
+fn checkout_via_verified_temp_ref(
+    jj: &dyn Jj,
+    target: VerifiedCheckoutTarget<'_>,
 ) -> Result<String> {
+    let VerifiedCheckoutTarget {
+        git_dir,
+        remote_name,
+        src_ref,
+        pr_number,
+        choice,
+        track_remote,
+        expected_sha,
+    } = target;
     // Unique per-process temp ref avoids colliding with a user's `pr-<N>`
     // bookmark even when auto-local-bookmark / auto-track-bookmarks is enabled.
     let temp_name = format!("tmp-{pr_number}-{}", std::process::id());
@@ -285,10 +281,19 @@ fn checkout_via_temp_ref(
     let target_revset = revset::remote_bookmark_target(&temp_name, TEMP_REMOTE);
     let commit_id = verify_fetched_commit(jj, &target_revset, expected_sha, remote_name, src_ref)?;
 
-    if choice.action == BookmarkAction::Create {
-        jj.create_bookmark(&choice.name, &revset::symbol(&commit_id))?;
+    if track_remote {
+        let dst_ref = format!("refs/remotes/{remote_name}/{}", choice.name);
+        jj.git_update_ref(git_dir, &dst_ref, &commit_id)?;
+        // Delete temp ref and import once so `dst_ref` becomes tracked without a
+        // redundant `git import`.
+        guard.cleanup()?;
+        jj.track_bookmark(&choice.name, remote_name)?;
+    } else {
+        if choice.action == BookmarkAction::Create {
+            jj.create_bookmark(&choice.name, &revset::symbol(&commit_id))?;
+        }
+        guard.cleanup()?;
     }
-    guard.cleanup()?;
     Ok(choice.name.clone())
 }
 
@@ -435,6 +440,13 @@ mod tests {
                 .push(format!("git_delete_ref:{ref_name}"));
             Ok(())
         }
+        fn git_update_ref(&self, _: &Path, ref_name: &str, commit_id: &str) -> Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("git_update_ref:{ref_name}:{commit_id}"));
+            Ok(())
+        }
         fn git_import(&self) -> Result<()> {
             self.calls.lock().unwrap().push("git_import".to_string());
             Ok(())
@@ -508,14 +520,22 @@ mod tests {
             "base":{"ref":"main","repo":{"id":10}},"head":{"ref":"feat","label":"o:feat","sha":"abc1234567","repo":{"id":10}}}"#;
         let (res, log) = run_github_stub("/repos/o/r/pulls/42", same_body, "42", "abc1234567");
         res.unwrap();
+        let pid = std::process::id();
         assert_eq!(
             log,
             vec![
-                "git_fetch_ref:origin:refs/pull/42/head:refs/remotes/origin/feat",
-                "git_import",
-                r#"resolve_revision:remote_bookmarks(exact:"feat", exact:"origin")"#,
-                "track_bookmark:feat:origin",
-                r#"new_working_copy:"feat""#,
+                format!(
+                    "git_fetch_ref:origin:refs/pull/42/head:refs/remotes/jjpr-checkout/tmp-42-{pid}"
+                ),
+                "git_import".to_string(),
+                format!(
+                    r#"resolve_revision:remote_bookmarks(exact:"tmp-42-{pid}", exact:"jjpr-checkout")"#
+                ),
+                "git_update_ref:refs/remotes/origin/feat:abc1234567".to_string(),
+                format!("git_delete_ref:refs/remotes/jjpr-checkout/tmp-42-{pid}"),
+                "git_import".to_string(),
+                "track_bookmark:feat:origin".to_string(),
+                r#"new_working_copy:"feat""#.to_string(),
             ]
         );
 
@@ -524,7 +544,7 @@ mod tests {
             "base":{"ref":"main","repo":{"id":10}},"head":{"ref":"patch","label":"forker:patch","sha":"def5678901","repo":{"id":99}}}"#;
         let (res, log) = run_github_stub("/repos/o/r/pulls/43", fork_body, "43", "def5678901");
         res.unwrap();
-        let temp_name = format!("tmp-43-{}", std::process::id());
+        let temp_name = format!("tmp-43-{pid}");
         assert_eq!(
             log,
             vec![
@@ -560,9 +580,14 @@ mod tests {
         let err = res.unwrap_err();
         assert!(err.to_string().contains("abc1234567"), "{err}");
         assert!(
-            !log.iter()
-                .any(|c| c.starts_with("track_bookmark") || c.starts_with("new_working_copy")),
-            "must not track or move wc on SHA mismatch: {log:?}"
+            !log.iter().any(|c| c.starts_with("git_update_ref")
+                || c.starts_with("track_bookmark")
+                || c.starts_with("new_working_copy")),
+            "must not update remote ref, track, or move wc on SHA mismatch: {log:?}"
+        );
+        assert!(
+            log.iter().any(|c| c.starts_with("git_delete_ref")),
+            "must clean up temp ref on SHA mismatch: {log:?}"
         );
 
         let fork_body = r#"{"number":43,"html_url":"https://github.com/o/r/pull/43","title":"Fork mismatch",
@@ -583,16 +608,17 @@ mod tests {
     }
 
     #[test]
-    fn unknown_origin_deleted_fork_null_project_and_empty_label_are_refused() {
+    fn deleted_forks_on_github_check_out_as_pr_number_while_missing_target_id_refuses() {
         let gh_deleted_fork = r#"{"number":44,"html_url":"https://github.com/o/r/pull/44","title":"Deleted fork",
-            "state":"open","merged_at":null,"node_id":"PR_44",
+            "state":"closed","merged_at":"2026-01-01T00:00:00Z","node_id":"PR_44",
             "base":{"ref":"main","repo":{"id":10}},"head":{"ref":"feat","label":"forker:feat","sha":"abc1234567","repo":null}}"#;
         let (res, log) =
             run_github_stub("/repos/o/r/pulls/44", gh_deleted_fork, "44", "abc1234567");
-        let err = res.unwrap_err();
+        res.unwrap();
         assert!(
-            log.is_empty(),
-            "deleted fork must refuse before fetch ({err}): {log:?}"
+            log.contains(&r#"create_bookmark:pr-44:"abc1234567""#.to_string())
+                && !log.iter().any(|c| c.starts_with("track_bookmark")),
+            "deleted fork must use local pr-44 without remote tracking: {log:?}"
         );
 
         let gh_empty_label = r#"{"number":45,"html_url":"https://github.com/o/r/pull/45","title":"Empty label",
@@ -602,11 +628,15 @@ mod tests {
         let err = res.unwrap_err();
         assert!(
             log.is_empty(),
-            "empty head.label without repo IDs must refuse before fetch ({err}): {log:?}"
+            "missing base repo ID must refuse before fetch ({err}): {log:?}"
         );
+    }
 
+    #[test]
+    fn gitlab_and_forgejo_deleted_forks_check_out_safely_as_pr_number() {
+        let pid = std::process::id();
         let gl_null_source = r#"{"iid":16,"web_url":"https://gitlab.com/o/r/-/merge_requests/16",
-            "title":"Deleted fork MR","state":"opened","target_branch":"main","source_branch":"patch",
+            "title":"Deleted fork MR","state":"merged","target_branch":"main","source_branch":"patch",
             "sha":"deadbeef1234","source_project_id":null,"target_project_id":10}"#;
         let server = StubServer::start(vec![route(
             "GET",
@@ -621,7 +651,7 @@ mod tests {
             PaginationStyle::LinkHeader,
         ));
         let jj = RecordingStubJj::new("deadbeef1234");
-        let err = run_with_forge(
+        run_with_forge(
             &jj,
             &forge,
             ForgeKind::GitLab,
@@ -636,15 +666,17 @@ mod tests {
                 dry_run: false,
             },
         )
-        .unwrap_err();
+        .unwrap();
         assert!(
-            jj.log().is_empty(),
-            "null source_project_id must refuse before fetch ({err}): {:?}",
+            jj.log()
+                .contains(&r#"create_bookmark:pr-16:"deadbeef1234""#.to_string())
+                && !jj.log().iter().any(|c| c.starts_with("track_bookmark")),
+            "GitLab deleted fork must use local pr-16: {:?}",
             jj.log()
         );
 
         let fj_deleted_fork = r#"{"number":17,"html_url":"https://codeberg.org/o/r/pulls/17",
-            "title":"Deleted Forgejo fork","state":"open","merged":false,
+            "title":"Deleted Forgejo fork","state":"closed","merged":true,
             "base":{"ref":"main","repo_id":10,"repo":{"id":10}},
             "head":{"ref":"feat","label":"feat","sha":"cafebabe1234","repo_id":99,"repo":null}}"#;
         let server = StubServer::start(vec![route(
@@ -660,7 +692,7 @@ mod tests {
             PaginationStyle::PageNumber { limit: 50 },
         ));
         let jj = RecordingStubJj::new("cafebabe1234");
-        let err = run_with_forge(
+        run_with_forge(
             &jj,
             &forge,
             ForgeKind::Forgejo,
@@ -675,10 +707,14 @@ mod tests {
                 dry_run: false,
             },
         )
-        .unwrap_err();
+        .unwrap();
         assert!(
-            jj.log().is_empty(),
-            "Forgejo deleted fork must refuse before fetch ({err}): {:?}",
+            jj.log().contains(&format!(
+                "git_fetch_ref:origin:refs/pull/17/head:refs/remotes/jjpr-checkout/tmp-17-{pid}"
+            )) && jj
+                .log()
+                .contains(&r#"create_bookmark:pr-17:"cafebabe1234""#.to_string()),
+            "Forgejo deleted fork must use local pr-17: {:?}",
             jj.log()
         );
     }

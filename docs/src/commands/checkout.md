@@ -20,11 +20,13 @@ because fetching the PR head from the remote is required.
 
 ## Verification before switching
 
-`jjpr checkout` requires a head commit SHA and both head and base
-repository IDs from the forge, refusing deleted forks or responses
-missing either. After fetching, it checks that the imported commit
-matches the forge's head SHA before creating, tracking, or switching to
-any bookmark.
+`jjpr checkout` requires a head commit SHA and the target repository ID
+from the forge, refusing responses missing either. If the source fork was
+deleted after merge/close, it falls back safely to a purely local
+`pr-<N>` bookmark (never trusting the fork's branch name or setting
+remote tracking). After fetching into a temporary ref, it checks that the
+imported commit matches the forge's head SHA before updating any remote
+ref, creating or tracking a bookmark, or switching your working copy.
 
 ## How bookmarks are named and fetched
 

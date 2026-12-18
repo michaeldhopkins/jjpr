@@ -11,6 +11,15 @@ use super::super::{revset, version};
 use super::JjRunner;
 use crate::undo::journal::repo_store_dir;
 
+fn git_dir_str<'a>(git_dir: &'a Path, missing_git_msg: &str) -> Result<&'a str> {
+    if !git_available() {
+        anyhow::bail!("{missing_git_msg}");
+    }
+    git_dir
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 git directory path: {}", git_dir.display()))
+}
+
 impl JjRunner {
     pub(super) fn do_git_root(&self) -> Result<PathBuf> {
         if let Ok(out) = self.run_jj(&["git", "root"]) {
@@ -38,14 +47,12 @@ impl JjRunner {
         src_ref: &str,
         dst_ref: &str,
     ) -> Result<()> {
-        if !git_available() {
-            anyhow::bail!("git not found. `jjpr checkout` needs git to fetch PR refs.");
-        }
-        let git_dir_str = git_dir.to_str().ok_or_else(|| {
-            anyhow::anyhow!("non-UTF-8 git directory path: {}", git_dir.display())
-        })?;
+        let dir = git_dir_str(
+            git_dir,
+            "git not found. `jjpr checkout` needs git to fetch PR refs.",
+        )?;
         let refspec = format!("+{src_ref}:{dst_ref}");
-        let args = ["--git-dir", git_dir_str, "fetch", "--", remote, &refspec];
+        let args = ["--git-dir", dir, "fetch", "--", remote, &refspec];
         crate::verbose::jj(&args, || {
             run_git_utf8_with_retry(self.repo_path(), &args, is_transient_error)
         })?;
@@ -53,13 +60,20 @@ impl JjRunner {
     }
 
     pub(super) fn do_git_delete_ref(&self, git_dir: &Path, ref_name: &str) -> Result<()> {
-        if !git_available() {
-            anyhow::bail!("git not found");
-        }
-        let git_dir_str = git_dir.to_str().ok_or_else(|| {
-            anyhow::anyhow!("non-UTF-8 git directory path: {}", git_dir.display())
-        })?;
-        let args = ["--git-dir", git_dir_str, "update-ref", "-d", ref_name];
+        let dir = git_dir_str(git_dir, "git not found")?;
+        let args = ["--git-dir", dir, "update-ref", "-d", ref_name];
+        crate::verbose::jj(&args, || run_git_utf8(self.repo_path(), &args))?;
+        Ok(())
+    }
+
+    pub(super) fn do_git_update_ref(
+        &self,
+        git_dir: &Path,
+        ref_name: &str,
+        commit_id: &str,
+    ) -> Result<()> {
+        let dir = git_dir_str(git_dir, "git not found")?;
+        let args = ["--git-dir", dir, "update-ref", ref_name, commit_id];
         crate::verbose::jj(&args, || run_git_utf8(self.repo_path(), &args))?;
         Ok(())
     }

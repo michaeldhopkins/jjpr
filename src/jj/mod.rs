@@ -201,6 +201,13 @@ pub trait Jj: Send + Sync {
         anyhow::bail!("git_delete_ref is not implemented here")
     }
 
+    /// Point a git ref at an already-imported `commit_id` via
+    /// `git --git-dir <git_dir> update-ref <ref_name> <commit_id>`.
+    fn git_update_ref(&self, git_dir: &Path, ref_name: &str, commit_id: &str) -> Result<()> {
+        let _ = (git_dir, ref_name, commit_id);
+        anyhow::bail!("git_update_ref is not implemented here")
+    }
+
     /// Import changes made in the underlying Git repo (`jj git import`).
     fn git_import(&self) -> Result<()> {
         anyhow::bail!("git_import is not implemented here")

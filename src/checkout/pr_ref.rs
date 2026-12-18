@@ -174,7 +174,10 @@ pub enum PrOrigin {
     SameRepo,
     /// Positively confirmed fork (`head.repo_id != base.repo_id`).
     Fork,
-    /// Origin cannot be confirmed (missing/null repo ID, deleted fork, etc.).
+    /// Confirmed target repository (`base.repo_id > 0`), deleted/missing source
+    /// repo (`head.repo_id` missing or zero): handled fail-closed like `Fork`.
+    DeletedFork,
+    /// Target repository ID itself cannot be confirmed: refuses checkout.
     Unknown,
 }
 
@@ -190,6 +193,7 @@ pub fn classify_pr_origin(pr: &PullRequest) -> PrOrigin {
                 PrOrigin::Fork
             }
         }
+        (None, Some(base)) if base > 0 => PrOrigin::DeletedFork,
         _ => PrOrigin::Unknown,
     }
 }
@@ -491,6 +495,9 @@ mod tests {
                 }
                 (Some(h), Some(b)) if h > 0 && b > 0 => {
                     prop_assert_eq!(origin, PrOrigin::Fork);
+                }
+                (None, Some(b)) if b > 0 => {
+                    prop_assert_eq!(origin, PrOrigin::DeletedFork);
                 }
                 _ => {
                     prop_assert_eq!(origin, PrOrigin::Unknown);

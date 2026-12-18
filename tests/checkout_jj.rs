@@ -377,10 +377,16 @@ fn checkout_fork_pr_creates_pr_number_bookmark_and_survives_fetch_and_autotrack(
     );
     assert!(refs.is_empty(), "temp ref left behind: {refs}");
 
-    // Subsequent jj git fetch must not prune `pr-77`.
+    // Subsequent jj git fetch must not prune `pr-77`, and no temp bookmark leaked.
     repo.run_jj(&["git", "fetch"]);
     let listed = repo.run_jj(&["bookmark", "list", "exact:\"pr-77\""]);
     assert!(listed.contains("pr-77"), "pr-77 pruned on fetch: {listed}");
+    let all_listed = repo.run_jj(&["bookmark", "list"]);
+    let tmp_prefix = format!("tmp-77-{}", std::process::id());
+    assert!(
+        !all_listed.contains(&tmp_prefix),
+        "temp bookmark leaked under auto-local-bookmark: {all_listed}"
+    );
 }
 
 #[test]
@@ -546,9 +552,33 @@ fn checkout_refuses_sha_mismatch_and_dry_run_makes_no_changes() {
         "remote\n",
     );
 
-    // SHA mismatch on fork PR -> refused, temp ref cleaned, no bookmark, wc unchanged.
+    // SHA mismatch on open same-repo PR -> refused, temp ref cleaned, origin ref and wc unchanged.
     let wc_before = repo.runner().get_working_copy_commit_id().unwrap();
     let bad_sha = "000000000000000000000000000000000000dead";
+    let mismatch_same_repo = StubForge {
+        pr: make_pr(50, "feat/fresh-same", true, bad_sha),
+        state: open_state(),
+    };
+    let err = run_checkout(
+        repo.path(),
+        &mismatch_same_repo,
+        ForgeKind::GitHub,
+        CheckoutOptions {
+            pr_input: "50",
+            bookmark_override: None,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains(bad_sha), "{err}");
+    assert!(
+        repo.run_jj(&["bookmark", "list", "--all", "exact:\"feat/fresh-same\""])
+            .trim()
+            .is_empty(),
+        "remote ref must not be created or imported on SHA mismatch"
+    );
+
+    // SHA mismatch on fork PR -> refused, temp ref cleaned, no bookmark, wc unchanged.
     let mismatch_forge = StubForge {
         pr: make_pr(50, "feat/other", false, bad_sha),
         state: open_state(),

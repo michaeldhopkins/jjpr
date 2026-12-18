@@ -110,7 +110,7 @@ pub fn choose_bookmark_name(
         return check_existing_candidate(name, ctx.remote_name, inventory, target_commit, false);
     }
 
-    if ctx.origin == PrOrigin::Fork {
+    if matches!(ctx.origin, PrOrigin::Fork | PrOrigin::DeletedFork) {
         let name = format!("pr-{}", ctx.pr.number);
         if name == ctx.default_branch {
             bail!(
