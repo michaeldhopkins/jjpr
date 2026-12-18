@@ -337,6 +337,10 @@ impl Jj for JjRunner {
         self.do_git_import()
     }
 
+    fn git_import_for_bookmark(&self, bookmark: &str) -> Result<()> {
+        self.do_git_import_for_bookmark(bookmark)
+    }
+
     fn list_all_local_bookmarks(&self) -> Result<Vec<Bookmark>> {
         self.do_list_all_local_bookmarks()
     }

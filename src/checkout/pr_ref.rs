@@ -71,9 +71,10 @@ fn parse_positive_pr_number(s: &str) -> Option<u64> {
 }
 
 fn parse_pr_url(input: &str) -> Option<PrUrl> {
-    let rest = input
+    let (rest, default_port) = input
         .strip_prefix("https://")
-        .or_else(|| input.strip_prefix("http://"))?;
+        .map(|r| (r, ":443"))
+        .or_else(|| input.strip_prefix("http://").map(|r| (r, ":80")))?;
     let (authority, raw_path) = rest.split_once('/')?;
     if authority.is_empty()
         || authority.contains('@')
@@ -83,6 +84,11 @@ fn parse_pr_url(input: &str) -> Option<PrUrl> {
         return None;
     }
     validate_host_port(authority)?;
+    let lower_authority = authority.to_ascii_lowercase();
+    let host = lower_authority
+        .strip_suffix(default_port)
+        .unwrap_or(&lower_authority)
+        .to_string();
 
     // Strip #fragment then ?query from the path.
     let path = raw_path.split('#').next().unwrap_or(raw_path);
@@ -110,7 +116,7 @@ fn parse_pr_url(input: &str) -> Option<PrUrl> {
         };
         return Some(PrUrl {
             kind: Some(kind),
-            host: authority.to_ascii_lowercase(),
+            host,
             owner: owner.to_string(),
             repo: repo.to_string(),
             number,
@@ -132,11 +138,16 @@ fn parse_pr_url(input: &str) -> Option<PrUrl> {
     let (repo, ns) = prefix.split_last()?;
     Some(PrUrl {
         kind: Some(ForgeKind::GitLab),
-        host: authority.to_ascii_lowercase(),
+        host,
         owner: ns.join("/"),
         repo: (*repo).to_string(),
         number,
     })
+}
+
+fn hosts_match(remote_host: &str, url_host: &str) -> bool {
+    let normalized_remote = remote_host.strip_suffix(":443").unwrap_or(remote_host);
+    normalized_remote.eq_ignore_ascii_case(url_host)
 }
 
 fn validate_host_port(authority: &str) -> Option<()> {
@@ -210,7 +221,7 @@ pub fn find_matching_remote(
         let Some(host) = remote::extract_host(&r.url) else {
             continue;
         };
-        if !host.eq_ignore_ascii_case(&url.host) {
+        if !hosts_match(host, &url.host) {
             continue;
         }
         let parsed = match config_forge {
@@ -259,9 +270,13 @@ pub fn verify_url_matches_remote(
             repo_info.repo
         );
     }
-    if let Some(host) = remote_host
-        && !host.eq_ignore_ascii_case(&url.host)
-    {
+    let Some(host) = remote_host else {
+        bail!(
+            "cannot verify PR URL host '{}' against remote '{remote_name}': remote host is unknown",
+            url.host
+        );
+    };
+    if !hosts_match(host, &url.host) {
         bail!(
             "PR URL host '{}' does not match remote '{remote_name}' host '{host}'",
             url.host
@@ -405,6 +420,73 @@ mod tests {
             )
             .is_ok()
         );
+        // Mismatched host must be rejected.
+        let host_err = verify_url_matches_remote(
+            &ok_url,
+            "origin",
+            ForgeKind::GitHub,
+            Some("ghe.example.com"),
+            &repo,
+        )
+        .unwrap_err();
+        assert!(
+            host_err
+                .to_string()
+                .contains("host 'github.com' does not match"),
+            "{host_err}"
+        );
+        // Unknown remote host fails closed when verifying a URL.
+        let unknown_err =
+            verify_url_matches_remote(&ok_url, "origin", ForgeKind::GitHub, None, &repo)
+                .unwrap_err();
+        assert!(
+            unknown_err.to_string().contains("remote host is unknown"),
+            "{unknown_err}"
+        );
+        // Explicit default port (:443 for https, :80 for http) normalizes to bare host,
+        // while non-default ports remain distinct and are refused on mismatch.
+        let PrRef::Url(default_port_url) =
+            parse_pr_ref("https://github.com:443/owner/repo/pull/5").unwrap()
+        else {
+            panic!("url")
+        };
+        assert_eq!(default_port_url.host, "github.com");
+        assert!(
+            verify_url_matches_remote(
+                &default_port_url,
+                "origin",
+                ForgeKind::GitHub,
+                Some("github.com"),
+                &repo
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_url_matches_remote(
+                &ok_url,
+                "origin",
+                ForgeKind::GitHub,
+                Some("github.com:443"),
+                &repo
+            )
+            .is_ok()
+        );
+        let PrRef::Url(non_default_port_url) =
+            parse_pr_ref("https://github.com:8443/owner/repo/pull/5").unwrap()
+        else {
+            panic!("url")
+        };
+        assert!(
+            verify_url_matches_remote(
+                &non_default_port_url,
+                "origin",
+                ForgeKind::GitHub,
+                Some("github.com"),
+                &repo
+            )
+            .is_err()
+        );
+        // Mismatched forge kind must be rejected.
         assert!(
             verify_url_matches_remote(
                 &ok_url,

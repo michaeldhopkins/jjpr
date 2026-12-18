@@ -213,6 +213,13 @@ pub trait Jj: Send + Sync {
         anyhow::bail!("git_import is not implemented here")
     }
 
+    /// Import changes made in the underlying Git repo (`jj git import`),
+    /// updating the working copy when `@` sits on `bookmark` so force-pushed
+    /// remote updates do not leave the working copy stale.
+    fn git_import_for_bookmark(&self, _bookmark: &str) -> Result<()> {
+        self.git_import()
+    }
+
     /// Every local bookmark in the repo (not scoped to `mine()` or `@`).
     fn list_all_local_bookmarks(&self) -> Result<Vec<Bookmark>> {
         self.get_my_bookmarks()

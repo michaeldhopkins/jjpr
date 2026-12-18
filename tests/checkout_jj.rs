@@ -6,7 +6,7 @@ use std::process::Command;
 use anyhow::Result;
 use tempfile::TempDir;
 
-use jjpr::checkout::{CheckoutOptions, run_with_forge};
+use jjpr::checkout::{CheckoutOptions, RemoteTarget, run_with_forge};
 use jjpr::forge::types::{
     ChecksStatus, IssueComment, MergeMethod, PrMergeability, PrState, PullRequest, PullRequestRef,
     RepoInfo, ReviewSummary,
@@ -114,8 +114,8 @@ fn seed_pr_ref_from_base(
     file_name: &str,
     content: &str,
 ) -> String {
-    let tmp = TempDir::new().unwrap();
-    let origin_str = origin.to_str().unwrap();
+    let tmp = TempDir::new().expect("create temp dir");
+    let origin_str = origin.to_str().expect("utf-8 origin path");
     git(tmp.path(), &["clone", "-q", origin_str, "work"]);
     let work = tmp.path().join("work");
     if let Some(base) = base_branch {
@@ -132,18 +132,24 @@ fn seed_pr_ref_from_base(
     } else {
         git(&work, &["checkout", "-q", "-b", "pr-branch"]);
     }
-    std::fs::write(work.join(file_name), content).unwrap();
+    std::fs::write(work.join(file_name), content).expect("write seeded file");
     git(&work, &["add", file_name]);
     git(&work, &["commit", "-q", "-m", &format!("Add {file_name}")]);
     let sha = git(&work, &["rev-parse", "HEAD"]);
     git(
         &work,
-        &["push", "-q", "origin", &format!("HEAD:{forge_ref}")],
+        &["push", "-q", "-f", "origin", &format!("HEAD:{forge_ref}")],
     );
     if let Some(branch) = branch_name {
         git(
             &work,
-            &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")],
+            &[
+                "push",
+                "-q",
+                "-f",
+                "origin",
+                &format!("HEAD:refs/heads/{branch}"),
+            ],
         );
     }
     sha
@@ -211,7 +217,18 @@ fn run_checkout(
     opts: CheckoutOptions<'_>,
 ) -> Result<()> {
     let jj = JjRunner::new(repo_path.to_path_buf())?;
-    run_with_forge(&jj, forge, kind, "origin", &repo_info(), opts)
+    let info = repo_info();
+    run_with_forge(
+        &jj,
+        forge,
+        &RemoteTarget {
+            forge_kind: kind,
+            remote_name: "origin",
+            remote_host: Some("github.com"),
+            repo_info: &info,
+        },
+        opts,
+    )
 }
 
 #[test]
@@ -539,12 +556,12 @@ fn checkout_refuses_conflicted_and_existing_different_commit_bookmarks() {
 }
 
 #[test]
-fn checkout_refuses_sha_mismatch_and_dry_run_makes_no_changes() {
+fn checkout_refuses_sha_mismatch_without_creating_bookmarks_or_refs() {
     if !common::jj_available() {
         return;
     }
     let repo = common::JjTestRepo::new();
-    let sha = seed_pr_ref(
+    let _sha = seed_pr_ref(
         repo.origin_path(),
         Some("feat/collide"),
         "refs/pull/50/head",
@@ -615,8 +632,28 @@ fn checkout_refuses_sha_mismatch_and_dry_run_makes_no_changes() {
         repo.runner().get_working_copy_commit_id().unwrap(),
         wc_before
     );
+}
 
-    // Dry-run changes nothing.
+#[test]
+fn checkout_dry_run_records_no_jj_op_or_git_refs() {
+    if !common::jj_available() {
+        return;
+    }
+    let repo = common::JjTestRepo::new();
+    let sha = seed_pr_ref(
+        repo.origin_path(),
+        Some("feat/dry-same"),
+        "refs/pull/50/head",
+        "dry.txt",
+        "dry\n",
+    );
+    let git_dir = repo.runner().git_root().unwrap();
+    let wc_before = repo.runner().get_working_copy_commit_id().unwrap();
+    let op_before_dry = repo.runner().current_operation_id().unwrap();
+    let refs_before_dry = git(
+        repo.path(),
+        &["--git-dir", git_dir.to_str().unwrap(), "for-each-ref"],
+    );
     let ok_fork = StubForge {
         pr: make_pr(50, "feat/other", false, &sha),
         state: open_state(),
@@ -632,8 +669,41 @@ fn checkout_refuses_sha_mismatch_and_dry_run_makes_no_changes() {
         },
     )
     .unwrap();
+    let ok_same = StubForge {
+        pr: make_pr(50, "feat/dry-same", true, &sha),
+        state: open_state(),
+    };
+    run_checkout(
+        repo.path(),
+        &ok_same,
+        ForgeKind::GitHub,
+        CheckoutOptions {
+            pr_input: "50",
+            bookmark_override: None,
+            dry_run: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        repo.runner().current_operation_id().unwrap(),
+        op_before_dry,
+        "dry-run must not record any jj operation"
+    );
+    let refs_after_dry = git(
+        repo.path(),
+        &["--git-dir", git_dir.to_str().unwrap(), "for-each-ref"],
+    );
+    assert_eq!(
+        refs_after_dry, refs_before_dry,
+        "dry-run must not create or modify any git ref"
+    );
     assert!(
-        repo.run_jj(&["bookmark", "list", "exact:\"dry-50\""])
+        repo.run_jj(&["bookmark", "list", "--all", "exact:\"dry-50\""])
+            .trim()
+            .is_empty()
+    );
+    assert!(
+        repo.run_jj(&["bookmark", "list", "--all", "exact:\"feat/dry-same\""])
             .trim()
             .is_empty()
     );
@@ -707,4 +777,145 @@ fn checkout_works_from_secondary_workspace_and_preserves_uncommitted_edits() {
         !String::from_utf8_lossy(&has_wip.stdout).trim().is_empty(),
         "wip.txt must be preserved in jj history"
     );
+}
+
+#[test]
+fn checkout_refuses_untracked_local_bookmark_at_origin_commit_on_force_push() {
+    if !common::jj_available() {
+        return;
+    }
+    let repo = common::JjTestRepo::new();
+    let sha1 = seed_pr_ref(
+        repo.origin_path(),
+        Some("feat/untracked"),
+        "refs/pull/60/head",
+        "v1.txt",
+        "v1\n",
+    );
+    // Fetch so untracked `feat/untracked@origin` sits at `sha1`, then create an
+    // untracked local bookmark `feat/untracked` at the same commit.
+    repo.run_jj(&["git", "fetch"]);
+    repo.run_jj(&["bookmark", "create", "feat/untracked", "-r", &sha1]);
+
+    // Force-push `feat/untracked` on origin to an unrelated commit `sha2` off main.
+    let sha2 = seed_pr_ref(
+        repo.origin_path(),
+        Some("feat/untracked"),
+        "refs/pull/60/head",
+        "v2.txt",
+        "v2\n",
+    );
+    assert_ne!(sha1, sha2);
+
+    let wc_before = repo.runner().get_working_copy_commit_id().unwrap();
+    let op_before = repo.runner().current_operation_id().unwrap();
+    let forge = StubForge {
+        pr: make_pr(60, "feat/untracked", true, &sha2),
+        state: open_state(),
+    };
+    let err = run_checkout(
+        repo.path(),
+        &forge,
+        ForgeKind::GitHub,
+        CheckoutOptions {
+            pr_input: "60",
+            bookmark_override: None,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("already exists at a different commit"),
+        "untracked local bookmark at origin commit must refuse before fetch, not conflict: {err}"
+    );
+    assert_eq!(
+        repo.runner().current_operation_id().unwrap(),
+        op_before,
+        "refused checkout must not mutate jj state"
+    );
+    assert_eq!(
+        repo.runner().get_working_copy_commit_id().unwrap(),
+        wc_before
+    );
+    let local_commit = repo
+        .run_jj(&[
+            "log",
+            "--no-graph",
+            "-r",
+            "bookmarks(exact:\"feat/untracked\")",
+            "-T",
+            "commit_id",
+        ])
+        .trim()
+        .to_string();
+    assert_eq!(
+        local_commit, sha1,
+        "local bookmark must remain intact and unconflicted at sha1"
+    );
+}
+
+#[test]
+fn checkout_updates_tracked_synced_bookmark_cleanly_on_force_push() {
+    if !common::jj_available() {
+        return;
+    }
+    let repo = common::JjTestRepo::new();
+    let tracked_sha1 = seed_pr_ref(
+        repo.origin_path(),
+        Some("feat/tracked-fp"),
+        "refs/pull/61/head",
+        "t1.txt",
+        "t1\n",
+    );
+    let forge_t1 = StubForge {
+        pr: make_pr(61, "feat/tracked-fp", true, &tracked_sha1),
+        state: open_state(),
+    };
+    run_checkout(
+        repo.path(),
+        &forge_t1,
+        ForgeKind::GitHub,
+        CheckoutOptions {
+            pr_input: "61",
+            bookmark_override: None,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    let tracked_sha2 = seed_pr_ref(
+        repo.origin_path(),
+        Some("feat/tracked-fp"),
+        "refs/pull/61/head",
+        "t2.txt",
+        "t2\n",
+    );
+    let forge_t2 = StubForge {
+        pr: make_pr(61, "feat/tracked-fp", true, &tracked_sha2),
+        state: open_state(),
+    };
+    run_checkout(
+        repo.path(),
+        &forge_t2,
+        ForgeKind::GitHub,
+        CheckoutOptions {
+            pr_input: "61",
+            bookmark_override: None,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    let tracked_commit = repo
+        .run_jj(&[
+            "log",
+            "--no-graph",
+            "-r",
+            "bookmarks(exact:\"feat/tracked-fp\")",
+            "-T",
+            "commit_id",
+        ])
+        .trim()
+        .to_string();
+    assert_eq!(tracked_commit, tracked_sha2);
+    assert!(repo.path().join("t2.txt").exists());
 }

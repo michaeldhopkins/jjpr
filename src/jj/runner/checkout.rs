@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use vcs_runner::{git_available, is_transient_error, run_git_utf8, run_git_utf8_with_retry};
 
-use super::super::templates::{self, BOOKMARK_TEMPLATE};
+use super::super::templates::{self, BOOKMARK_TEMPLATE, CHECKOUT_BOOKMARK_TEMPLATE};
 use super::super::types::{Bookmark, BookmarkInventory};
 use super::super::{revset, version};
 use super::JjRunner;
@@ -83,6 +83,12 @@ impl JjRunner {
         Ok(())
     }
 
+    pub(super) fn do_git_import_for_bookmark(&self, bookmark: &str) -> Result<()> {
+        let sym = revset::symbol(bookmark);
+        self.run_stack_op(&sym, &["git", "import"])?;
+        Ok(())
+    }
+
     pub(super) fn do_list_all_local_bookmarks(&self) -> Result<Vec<Bookmark>> {
         let output = self.run_jj(&["bookmark", "list", "--template", BOOKMARK_TEMPLATE])?;
         let (bookmarks, warnings) = templates::parse_bookmark_output(&output)?;
@@ -91,7 +97,8 @@ impl JjRunner {
     }
 
     pub(super) fn do_checkout_bookmark_inventory(&self) -> Result<BookmarkInventory> {
-        let output = self.run_jj(&["bookmark", "list", "--template", BOOKMARK_TEMPLATE])?;
+        let output =
+            self.run_jj(&["bookmark", "list", "--template", CHECKOUT_BOOKMARK_TEMPLATE])?;
         let (bookmarks, conflicted) = templates::parse_bookmark_inventory(&output)?;
         self.warned_stale.warn(conflicted.clone());
         Ok(BookmarkInventory {

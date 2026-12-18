@@ -551,3 +551,33 @@ fn test_checkout_rejects_invalid_pr_ref() {
             .stderr(predicate::str::contains("invalid PR reference"));
     }
 }
+
+#[test]
+fn test_checkout_cli_run_rejects_mismatched_host_before_network() {
+    if !jj_available() {
+        return;
+    }
+    let repo_dir = TempDir::new().expect("create temp dir");
+    run_cmd("jj", &["git", "init", "--colocate"], repo_dir.path());
+    run_cmd(
+        "jj",
+        &[
+            "git",
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/repo.git",
+        ],
+        repo_dir.path(),
+    );
+
+    jjpr()
+        .current_dir(repo_dir.path())
+        .env("GITHUB_TOKEN", "test-dummy-token")
+        .args(["checkout", "https://ghe.example.com/owner/repo/pull/42"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "host 'ghe.example.com' does not match remote 'origin' host 'github.com'",
+        ));
+}

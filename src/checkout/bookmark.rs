@@ -24,7 +24,10 @@ pub fn is_valid_bookmark_name(name: &str) -> bool {
         return false;
     }
     if name.chars().any(|c| {
-        c.is_control() || c.is_whitespace() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        c.is_control()
+            || c.is_whitespace()
+            || is_invisible_or_bidi_format(c)
+            || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
     }) {
         return false;
     }
@@ -34,6 +37,18 @@ pub fn is_valid_bookmark_name(name: &str) -> bool {
             && !part.ends_with('.')
             && !part.ends_with(".lock")
     })
+}
+
+fn is_invisible_or_bidi_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 fn has_double_dot(s: &str) -> bool {
@@ -64,6 +79,9 @@ pub enum BookmarkAction {
 pub struct BookmarkChoice {
     pub name: String,
     pub action: BookmarkAction,
+    /// Whether checkout should update `refs/remotes/<remote>/<name>` and track it.
+    /// True only for open same-repo PRs using their unmodified head branch name.
+    pub track_remote: bool,
 }
 
 /// Inputs needed to decide the local bookmark name and action for `pr`.
@@ -147,7 +165,7 @@ fn check_existing_candidate(
     remote_name: &str,
     inventory: &BookmarkInventory,
     target_commit: &str,
-    allow_tracked_sync: bool,
+    track_remote: bool,
 ) -> Result<BookmarkChoice> {
     if inventory.conflicted.iter().any(|c| c == name) {
         bail!(
@@ -160,6 +178,7 @@ fn check_existing_candidate(
         return Ok(BookmarkChoice {
             name: name.to_string(),
             action: BookmarkAction::Create,
+            track_remote,
         });
     };
 
@@ -187,6 +206,7 @@ fn check_existing_candidate(
         return Ok(BookmarkChoice {
             name: name.to_string(),
             action: BookmarkAction::Reuse,
+            track_remote,
         });
     }
 
@@ -194,10 +214,11 @@ fn check_existing_candidate(
         return Ok(BookmarkChoice {
             name: name.to_string(),
             action: BookmarkAction::Reuse,
+            track_remote,
         });
     }
 
-    if allow_tracked_sync
+    if track_remote
         && existing.bookmark.has_remote
         && existing.bookmark.is_synced
         && existing.remotes.iter().any(|r| r == remote_name)
@@ -205,6 +226,7 @@ fn check_existing_candidate(
         return Ok(BookmarkChoice {
             name: name.to_string(),
             action: BookmarkAction::SyncTracked,
+            track_remote,
         });
     }
 
@@ -293,23 +315,24 @@ mod tests {
     fn bookmark_naming_handles_same_repo_forks_collisions_and_deleted_refs() {
         let empty = BookmarkInventory::default();
 
-        // Same-repo PR uses head branch name.
+        // Same-repo open PR uses head branch name and tracks remote.
         let p = pr(10, "feat/auth", Some(1), Some(1));
         assert_eq!(
             choose_bookmark_name(None, &ctx(&p, true), &empty, "222222222222").unwrap(),
             BookmarkChoice {
                 name: "feat/auth".to_string(),
                 action: BookmarkAction::Create,
+                track_remote: true,
             }
         );
 
-        // Forgejo deleted branch (`refs/pull/13/head`) on same-repo falls back to `pr-13`.
-        let deleted = pr(13, "refs/pull/13/head", Some(1), Some(1));
+        // Same-repo closed PR uses head branch name locally without remote tracking.
         assert_eq!(
-            choose_bookmark_name(None, &ctx(&deleted, false), &empty, "222222222222").unwrap(),
+            choose_bookmark_name(None, &ctx(&p, false), &empty, "222222222222").unwrap(),
             BookmarkChoice {
-                name: "pr-13".to_string(),
+                name: "feat/auth".to_string(),
                 action: BookmarkAction::Create,
+                track_remote: false,
             }
         );
 
@@ -323,6 +346,7 @@ mod tests {
             BookmarkChoice {
                 name: "feat/auth".to_string(),
                 action: BookmarkAction::SyncTracked,
+                track_remote: true,
             }
         );
         // Closed same-repo PR must NOT SyncTracked (it fetches via temp ref).
@@ -363,6 +387,75 @@ mod tests {
     }
 
     #[test]
+    fn same_repo_default_branch_override_deleted_and_bidi_never_track_remote() {
+        let empty = BookmarkInventory::default();
+        let p = pr(10, "feat/auth", Some(1), Some(1));
+
+        // Open same-repo PR with explicit --bookmark never tracks remote (even if name matches).
+        assert_eq!(
+            choose_bookmark_name(Some("review"), &ctx(&p, true), &empty, "222222222222").unwrap(),
+            BookmarkChoice {
+                name: "review".to_string(),
+                action: BookmarkAction::Create,
+                track_remote: false,
+            }
+        );
+        assert_eq!(
+            choose_bookmark_name(Some("feat/auth"), &ctx(&p, true), &empty, "222222222222")
+                .unwrap(),
+            BookmarkChoice {
+                name: "feat/auth".to_string(),
+                action: BookmarkAction::Create,
+                track_remote: false,
+            }
+        );
+
+        // Open same-repo PR named `main` (default branch) falls back to `pr-<N>` without tracking.
+        let same_main = pr(14, "main", Some(1), Some(1));
+        assert_eq!(
+            choose_bookmark_name(None, &ctx(&same_main, true), &empty, "222222222222").unwrap(),
+            BookmarkChoice {
+                name: "pr-14".to_string(),
+                action: BookmarkAction::Create,
+                track_remote: false,
+            }
+        );
+
+        // Forgejo deleted branch (`refs/pull/13/head`) on open or closed same-repo falls back to
+        // `pr-13` without remote tracking.
+        let deleted = pr(13, "refs/pull/13/head", Some(1), Some(1));
+        assert_eq!(
+            choose_bookmark_name(None, &ctx(&deleted, true), &empty, "222222222222").unwrap(),
+            BookmarkChoice {
+                name: "pr-13".to_string(),
+                action: BookmarkAction::Create,
+                track_remote: false,
+            }
+        );
+        assert_eq!(
+            choose_bookmark_name(None, &ctx(&deleted, false), &empty, "222222222222").unwrap(),
+            BookmarkChoice {
+                name: "pr-13".to_string(),
+                action: BookmarkAction::Create,
+                track_remote: false,
+            }
+        );
+
+        // Invisible/bidi Unicode format chars are rejected and fall back to `pr-<N>`.
+        assert!(!is_valid_bookmark_name("main\u{200B}"));
+        assert!(!is_valid_bookmark_name("feat\u{202E}txt"));
+        let spoofing_same = pr(15, "main\u{200B}", Some(1), Some(1));
+        assert_eq!(
+            choose_bookmark_name(None, &ctx(&spoofing_same, true), &empty, "222222222222").unwrap(),
+            BookmarkChoice {
+                name: "pr-15".to_string(),
+                action: BookmarkAction::Create,
+                track_remote: false,
+            }
+        );
+    }
+
+    #[test]
     fn fork_pr_defaults_to_pr_number_never_fork_branch_name() {
         let empty = BookmarkInventory::default();
         let fork = pr(42, "release", Some(99), Some(1));
@@ -371,6 +464,7 @@ mod tests {
             BookmarkChoice {
                 name: "pr-42".to_string(),
                 action: BookmarkAction::Create,
+                track_remote: false,
             }
         );
         let fork_main = pr(12, "main", Some(99), Some(1));
@@ -379,6 +473,7 @@ mod tests {
             BookmarkChoice {
                 name: "pr-12".to_string(),
                 action: BookmarkAction::Create,
+                track_remote: false,
             }
         );
         // Explicit --bookmark overrides pr-<N>.
@@ -388,6 +483,7 @@ mod tests {
             BookmarkChoice {
                 name: "review-42".to_string(),
                 action: BookmarkAction::Create,
+                track_remote: false,
             }
         );
     }
@@ -395,7 +491,11 @@ mod tests {
     proptest! {
         #[test]
         fn choose_bookmark_name_always_returns_valid_non_trunk_name(
-            head_ref in any::<String>(),
+            head_ref in prop_oneof![
+                Just("main".to_string()),
+                Just("refs/pull/1/head".to_string()),
+                any::<String>(),
+            ],
             is_fork in any::<bool>(),
             n in 1u64..100_000,
         ) {
@@ -403,7 +503,10 @@ mod tests {
             let empty = BookmarkInventory::default();
             let chosen = choose_bookmark_name(None, &ctx(&p, true), &empty, "222222222222").unwrap();
             prop_assert!(is_valid_bookmark_name(&chosen.name), "invalid {:?}", chosen.name);
-            prop_assert_ne!(chosen.name, "main");
+            prop_assert_ne!(chosen.name.as_str(), "main");
+            if is_fork || head_ref == "main" || !is_valid_bookmark_name(&head_ref) {
+                prop_assert!(!chosen.track_remote);
+            }
         }
 
         #[test]

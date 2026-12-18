@@ -27,6 +27,19 @@ pub const BOOKMARK_TEMPLATE: &str = concat!(
     r#" ++ '}' ++ "\n""#,
 );
 
+/// Template for `jj bookmark list` used by `jjpr checkout` to classify
+/// remote bookmarks by jj's actual tracking state (`tracked`) rather than
+/// commit equality.
+pub const CHECKOUT_BOOKMARK_TEMPLATE: &str = concat!(
+    r#"'{"name":' ++ name.escape_json()"#,
+    r#" ++ ',"remote":' ++ if(remote, remote.escape_json(), 'null')"#,
+    r#" ++ ',"tracked":' ++ if(tracked, 'true', 'false')"#,
+    r#" ++ ',"commitId":' ++ normal_target.commit_id().short().escape_json()"#,
+    r#" ++ ',"changeId":' ++ normal_target.change_id().short().escape_json()"#,
+    r#" ++ ',"remoteRefs":[' ++ normal_target.remote_bookmarks().map(|b| '[' ++ b.name().escape_json() ++ ',' ++ b.remote().escape_json() ++ ',' ++ if(b.tracked(), 'true', 'false') ++ ']').join(',') ++ ']'"#,
+    r#" ++ '}' ++ "\n""#,
+);
+
 /// Template for `jj log` that produces line-delimited JSON entries.
 /// Note: jj's escape_json() includes surrounding quotes, so array elements
 /// use escape_json() directly with comma joins (no extra quote wrapping).
@@ -59,25 +72,53 @@ struct RawBookmark {
     remote_refs: Vec<(String, String)>,
 }
 
+/// One line of [`CHECKOUT_BOOKMARK_TEMPLATE`] output.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCheckoutBookmark {
+    name: String,
+    remote: Option<String>,
+    tracked: bool,
+    commit_id: String,
+    change_id: String,
+    remote_refs: Vec<(String, String, bool)>,
+}
+
+struct ParsedBookmarkLine {
+    name: String,
+    remote: Option<String>,
+    tracked: bool,
+    commit_id: String,
+    change_id: String,
+    remote_refs: Vec<(String, String, bool)>,
+}
+
 /// The name, and the remote if the line is a remote ref's, from a line that is not
 /// JSON. jj prints `<Error: No Commit available>` in place of the target's fields
 /// for a conflicted ref, but `name` and `remote` come first and are whole JSON
 /// values, so each is decoded as one: escaped quotes and backslashes survive.
-fn name_of_malformed_line(line: &str) -> Option<(String, Option<String>)> {
+fn malformed_line_fields(line: &str) -> Option<(String, Option<String>, Option<bool>)> {
     let after_key = line.split(r#""name":"#).nth(1)?;
     let mut values = serde_json::Deserializer::from_str(after_key).into_iter::<String>();
     let name = values.next()?.ok()?;
     let rest = &after_key[values.byte_offset()..];
-    let remote = rest
-        .strip_prefix(r#","remote":"#)
+    let (remote, after_remote) = match rest.strip_prefix(r#","remote":"#) {
+        Some(r) => {
+            let mut rv = serde_json::Deserializer::from_str(r).into_iter::<Option<String>>();
+            let remote = rv.next().and_then(Result::ok).flatten();
+            (remote, &r[rv.byte_offset()..])
+        }
+        None => (None, rest),
+    };
+    let tracked = after_remote
+        .strip_prefix(r#","tracked":"#)
         .and_then(|r| {
             serde_json::Deserializer::from_str(r)
-                .into_iter::<Option<String>>()
+                .into_iter::<bool>()
                 .next()
         })
-        .and_then(Result::ok)
-        .flatten();
-    Some((name, remote))
+        .and_then(Result::ok);
+    Some((name, remote, tracked))
 }
 
 /// A remote that is a real forge remote, not colocation's `git`.
@@ -98,23 +139,59 @@ fn is_real_remote(remote: &str) -> bool {
 /// because jj could not render their local target: a conflicted bookmark, or one
 /// pointing at a missing commit (typically after a squash merge on the forge).
 pub fn parse_bookmark_output(output: &str) -> Result<(Vec<Bookmark>, Vec<String>)> {
-    let (entries, warnings) = parse_bookmark_inventory(output)?;
+    let (entries, warnings) = parse_bookmark_lines(output, |line| {
+        serde_json::from_str::<RawBookmark>(line).map(|raw| ParsedBookmarkLine {
+            name: raw.name,
+            remote: raw.remote,
+            tracked: true,
+            commit_id: raw.commit_id,
+            change_id: raw.change_id,
+            remote_refs: raw
+                .remote_refs
+                .into_iter()
+                .map(|(n, r)| (n, r, true))
+                .collect(),
+        })
+    })?;
     let bookmarks = entries.into_iter().map(|e| e.bookmark).collect();
     Ok((bookmarks, warnings))
 }
 
-/// Like [`parse_bookmark_output`], also returning the real remote names
-/// associated with each local bookmark.
+/// Parse `jj bookmark list --template CHECKOUT_BOOKMARK_TEMPLATE` output into
+/// local bookmarks and the real remotes each actively tracks.
+///
+/// Untracked remote bookmarks sharing a commit with a local bookmark are
+/// ignored so `jjpr checkout` never classifies an untracked local bookmark as
+/// synced with a remote.
 pub fn parse_bookmark_inventory(output: &str) -> Result<(Vec<CheckoutBookmark>, Vec<String>)> {
-    let mut locals: Vec<RawBookmark> = Vec::new();
+    parse_bookmark_lines(output, |line| {
+        serde_json::from_str::<RawCheckoutBookmark>(line).map(|raw| ParsedBookmarkLine {
+            name: raw.name,
+            remote: raw.remote,
+            tracked: raw.tracked,
+            commit_id: raw.commit_id,
+            change_id: raw.change_id,
+            remote_refs: raw.remote_refs,
+        })
+    })
+}
+
+fn parse_bookmark_lines<F>(
+    output: &str,
+    parse_line: F,
+) -> Result<(Vec<CheckoutBookmark>, Vec<String>)>
+where
+    F: Fn(&str) -> std::result::Result<ParsedBookmarkLine, serde_json::Error>,
+{
+    let mut locals: Vec<ParsedBookmarkLine> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut seen_unknown_malformed = false;
-    // Where each bookmark's remote refs point: `(remote, commit_id)` with `None`
-    // commit_id for one jj could not render.
+    // Where each bookmark's tracked remote refs point: `(remote, commit_id)`
+    // with `None` commit_id for one jj could not render.
     let mut remote_targets: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
 
     for line in output.lines().filter(|l| !l.trim().is_empty()) {
-        let (name, remote) = match serde_json::from_str::<RawBookmark>(line) {
+        let (name, remote, tracked) = match parse_line(line) {
             // A line can be valid JSON and still carry no usable identity — an
             // empty `changeId` or `commitId`. Without this check the bookmark
             // reaches the change graph with an empty change id, and from there
@@ -125,7 +202,7 @@ pub fn parse_bookmark_inventory(output: &str) -> Result<(Vec<CheckoutBookmark>, 
             Ok(raw) if !raw.change_id.is_empty() && !raw.commit_id.is_empty() => {
                 match &raw.remote {
                     None => locals.push(raw),
-                    Some(remote) if is_real_remote(remote) => remote_targets
+                    Some(remote) if raw.tracked && is_real_remote(remote) => remote_targets
                         .entry(raw.name.clone())
                         .or_default()
                         .push((remote.clone(), Some(raw.commit_id.clone()))),
@@ -133,8 +210,8 @@ pub fn parse_bookmark_inventory(output: &str) -> Result<(Vec<CheckoutBookmark>, 
                 }
                 continue;
             }
-            Ok(raw) => (raw.name, raw.remote),
-            Err(_) => match name_of_malformed_line(line) {
+            Ok(raw) => (raw.name, raw.remote, Some(raw.tracked)),
+            Err(_) => match malformed_line_fields(line) {
                 Some(found) => found,
                 None => {
                     seen_unknown_malformed = true;
@@ -143,7 +220,7 @@ pub fn parse_bookmark_inventory(output: &str) -> Result<(Vec<CheckoutBookmark>, 
             },
         };
         match remote {
-            Some(remote) if is_real_remote(&remote) => {
+            Some(remote) if tracked != Some(false) && is_real_remote(&remote) => {
                 remote_targets.entry(name).or_default().push((remote, None));
             }
             Some(_) => {}
@@ -166,8 +243,8 @@ pub fn parse_bookmark_inventory(output: &str) -> Result<(Vec<CheckoutBookmark>, 
             let elsewhere = remote_targets.get(&raw.name).map_or(&[][..], Vec::as_slice);
             let mut remotes: Vec<String> = elsewhere.iter().map(|(r, _)| r.clone()).collect();
             let mut here = false;
-            for (name, remote) in &raw.remote_refs {
-                if *name == raw.name && is_real_remote(remote) {
+            for (name, remote, tracked) in &raw.remote_refs {
+                if *tracked && *name == raw.name && is_real_remote(remote) {
                     here = true;
                     if !remotes.contains(remote) {
                         remotes.push(remote.clone());
@@ -604,14 +681,18 @@ mod tests {
             r#"{{"name":"a\"b\\c","remote":"up\"stream","commitId":{ERR},"changeId":{ERR},"remoteRefs":[{ERR}]}}"#
         );
         assert_eq!(
-            name_of_malformed_line(&line),
-            Some((r#"a"b\c"#.to_string(), Some(r#"up"stream"#.to_string())))
+            malformed_line_fields(&line),
+            Some((
+                r#"a"b\c"#.to_string(),
+                Some(r#"up"stream"#.to_string()),
+                None
+            ))
         );
         assert_eq!(
-            name_of_malformed_line(&unrenderable("x", None)),
-            Some(("x".to_string(), None))
+            malformed_line_fields(&unrenderable("x", None)),
+            Some(("x".to_string(), None, None))
         );
-        assert_eq!(name_of_malformed_line("garbage"), None);
+        assert_eq!(malformed_line_fields("garbage"), None);
     }
 
     // Output of the template before it said which ref a line is has no `remote`,
@@ -622,6 +703,40 @@ mod tests {
         let (bookmarks, warnings) = parse_bookmark_output(old).unwrap();
         assert!(bookmarks.is_empty());
         assert_eq!(warnings, vec!["feature".to_string()]);
+    }
+
+    #[test]
+    fn checkout_inventory_classifies_by_tracking_state_not_commit_equality() {
+        let output = [
+            // Untracked local bookmark sharing a commit with untracked `feat/u@origin`:
+            // must NOT report has_remote, is_synced, or remotes = ["origin"].
+            r#"{"name":"feat/u","remote":null,"tracked":false,"commitId":"c1","changeId":"ch1","remoteRefs":[["feat/u","git",true],["feat/u","origin",false]]}"#,
+            // Even an untracked remote ref line (`--all-remotes` style) must be ignored.
+            r#"{"name":"feat/u","remote":"origin","tracked":false,"commitId":"c1","changeId":"ch1","remoteRefs":[["feat/u","origin",false]]}"#,
+            // Tracked local bookmark synced with `origin` and sharing a commit with untracked
+            // `feat/t@backup`: only tracked `"origin"` is recorded.
+            r#"{"name":"feat/t","remote":null,"tracked":false,"commitId":"c1","changeId":"ch1","remoteRefs":[["feat/t","origin",true],["feat/t","backup",false]]}"#,
+            // Tracked local bookmark ahead of `origin`: tracked remote recorded, unsynced.
+            r#"{"name":"feat/a","remote":null,"tracked":false,"commitId":"c2","changeId":"ch2","remoteRefs":[]}"#,
+            r#"{"name":"feat/a","remote":"origin","tracked":true,"commitId":"c1","changeId":"ch1","remoteRefs":[["feat/a","origin",true]]}"#,
+        ]
+        .join("\n");
+
+        let (entries, warnings) = parse_bookmark_inventory(&output).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(entries.len(), 3);
+
+        let u = &entries[0];
+        assert_eq!(status(&u.bookmark), ("feat/u", false, false));
+        assert!(u.remotes.is_empty(), "{:?}", u.remotes);
+
+        let t = &entries[1];
+        assert_eq!(status(&t.bookmark), ("feat/t", true, true));
+        assert_eq!(t.remotes, vec!["origin"]);
+
+        let a = &entries[2];
+        assert_eq!(status(&a.bookmark), ("feat/a", true, false));
+        assert_eq!(a.remotes, vec!["origin"]);
     }
 
     #[test]

@@ -16,7 +16,6 @@ use crate::jj::{Jj, JjRunner, revset};
 
 use bookmark::{
     BookmarkAction, BookmarkChoice, CheckoutContext, choose_bookmark_name, commits_match,
-    is_valid_bookmark_name,
 };
 use pr_ref::{
     PrOrigin, PrRef, classify_pr_origin, find_matching_remote, parse_pr_ref, pr_head_refspec,
@@ -49,6 +48,14 @@ pub struct CliCheckoutOptions<'a> {
     pub preferred_remote: Option<&'a str>,
     pub dry_run: bool,
     pub no_fetch: bool,
+}
+
+/// Resolved remote target for [`run_with_forge`].
+pub struct RemoteTarget<'a> {
+    pub forge_kind: ForgeKind,
+    pub remote_name: &'a str,
+    pub remote_host: Option<&'a str>,
+    pub repo_info: &'a RepoInfo,
 }
 
 /// Options for [`run_with_forge`], after remote and forge resolution.
@@ -86,17 +93,16 @@ pub fn run(opts: CliCheckoutOptions<'_>) -> Result<()> {
         repo_info,
     } = resolve_forge(&remotes, &cfg, preferred)?;
 
-    if let PrRef::Url(url) = &pr_ref {
-        let host = find_remote_host(&remotes, &remote_name);
-        verify_url_matches_remote(url, &remote_name, kind, host, &repo_info)?;
-    }
-
+    let remote_host = find_remote_host(&remotes, &remote_name);
     run_with_forge(
         &jj,
         forge.as_ref(),
-        kind,
-        &remote_name,
-        &repo_info,
+        &RemoteTarget {
+            forge_kind: kind,
+            remote_name: &remote_name,
+            remote_host,
+            repo_info: &repo_info,
+        },
         CheckoutOptions {
             pr_input: opts.pr_input,
             bookmark_override: opts.bookmark_override,
@@ -109,14 +115,18 @@ pub fn run(opts: CliCheckoutOptions<'_>) -> Result<()> {
 pub fn run_with_forge(
     jj: &dyn Jj,
     forge: &dyn Forge,
-    forge_kind: ForgeKind,
-    remote_name: &str,
-    repo_info: &RepoInfo,
+    target: &RemoteTarget<'_>,
     opts: CheckoutOptions<'_>,
 ) -> Result<()> {
+    let RemoteTarget {
+        forge_kind,
+        remote_name,
+        remote_host,
+        repo_info,
+    } = *target;
     let pr_ref = parse_pr_ref(opts.pr_input)?;
     if let PrRef::Url(url) = &pr_ref {
-        verify_url_matches_remote(url, remote_name, forge_kind, None, repo_info)?;
+        verify_url_matches_remote(url, remote_name, forge_kind, remote_host, repo_info)?;
     }
     let number = pr_ref.number();
     let (pr, state) = forge.get_pr(&repo_info.owner, &repo_info.repo, number)?;
@@ -145,11 +155,7 @@ pub fn run_with_forge(
         default_branch: &default_branch,
     };
     let choice = choose_bookmark_name(opts.bookmark_override, &ctx, &inventory, head_sha)?;
-    let track_remote = origin == PrOrigin::SameRepo
-        && pr_open
-        && opts.bookmark_override.is_none()
-        && is_valid_bookmark_name(&pr.head.ref_name)
-        && choice.name == pr.head.ref_name;
+    let track_remote = choice.track_remote;
 
     if opts.dry_run {
         print_dry_run(
@@ -229,6 +235,13 @@ impl TempRefGuard<'_> {
         self.jj.git_import()?;
         Ok(())
     }
+
+    fn cleanup_for_bookmark(mut self, bookmark: &str) -> Result<()> {
+        self.active = false;
+        self.jj.git_delete_ref(self.git_dir, &self.ref_name)?;
+        self.jj.git_import_for_bookmark(bookmark)?;
+        Ok(())
+    }
 }
 
 impl Drop for TempRefGuard<'_> {
@@ -285,8 +298,9 @@ fn checkout_via_verified_temp_ref(
         let dst_ref = format!("refs/remotes/{remote_name}/{}", choice.name);
         jj.git_update_ref(git_dir, &dst_ref, &commit_id)?;
         // Delete temp ref and import once so `dst_ref` becomes tracked without a
-        // redundant `git import`.
-        guard.cleanup()?;
+        // redundant `git import`. Update WC if `@` sits on this bookmark so a
+        // force-pushed remote update does not leave `@` stale before `jj new`.
+        guard.cleanup_for_bookmark(&choice.name)?;
         jj.track_bookmark(&choice.name, remote_name)?;
     } else {
         if choice.action == BookmarkAction::Create {
@@ -295,6 +309,10 @@ fn checkout_via_verified_temp_ref(
         guard.cleanup()?;
     }
     Ok(choice.name.clone())
+}
+
+fn sanitize_terminal_text(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
 }
 
 fn print_dry_run(
@@ -306,10 +324,10 @@ fn print_dry_run(
     track_remote: bool,
 ) {
     let label = kind.format_ref(pr.number);
+    let title = sanitize_terminal_text(&pr.title);
     println!(
-        "Would check out {} ({label}): {}",
-        kind.request_abbreviation(),
-        pr.title
+        "Would check out {} ({label}): {title}",
+        kind.request_abbreviation()
     );
     println!("  Would fetch {src_ref} from '{remote_name}'");
     if track_remote {
@@ -344,7 +362,7 @@ fn print_summary(
         println!("Checked out {label} at bookmark '{bookmark}'");
     }
     if !pr.html_url.is_empty() {
-        println!("  {}", pr.html_url);
+        println!("  {}", sanitize_terminal_text(&pr.html_url));
     }
 }
 
@@ -481,10 +499,10 @@ mod tests {
         }
     }
 
-    fn run_github_stub(
+    fn run_github_stub_with_opts(
         path: &str,
         body: &str,
-        pr_input: &str,
+        opts: CheckoutOptions<'_>,
         imported_commit: &str,
     ) -> (Result<()>, Vec<String>) {
         let server = StubServer::start(vec![route("GET", path, 200, body)]);
@@ -495,22 +513,97 @@ mod tests {
             PaginationStyle::LinkHeader,
         ));
         let jj = RecordingStubJj::new(imported_commit);
+        let repo_info = RepoInfo {
+            owner: "o".to_string(),
+            repo: "r".to_string(),
+        };
         let res = run_with_forge(
             &jj,
             &forge,
-            ForgeKind::GitHub,
-            "origin",
-            &RepoInfo {
-                owner: "o".to_string(),
-                repo: "r".to_string(),
+            &RemoteTarget {
+                forge_kind: ForgeKind::GitHub,
+                remote_name: "origin",
+                remote_host: Some("github.com"),
+                repo_info: &repo_info,
             },
+            opts,
+        );
+        (res, jj.log())
+    }
+
+    fn run_github_stub(
+        path: &str,
+        body: &str,
+        pr_input: &str,
+        imported_commit: &str,
+    ) -> (Result<()>, Vec<String>) {
+        run_github_stub_with_opts(
+            path,
+            body,
             CheckoutOptions {
                 pr_input,
                 bookmark_override: None,
                 dry_run: false,
             },
+            imported_commit,
+        )
+    }
+
+    #[test]
+    fn open_same_repo_override_and_fallback_stay_local_without_remote_tracking() {
+        // 1. Open same-repo PR with --bookmark override creates local bookmark without touching
+        //    refs/remotes/origin/review or calling track_bookmark.
+        let same_body = r#"{"number":42,"html_url":"https://github.com/o/r/pull/42","title":"Feat",
+            "state":"open","merged_at":null,"node_id":"PR_42",
+            "base":{"ref":"main","repo":{"id":10}},"head":{"ref":"feat","label":"o:feat","sha":"abc1234567","repo":{"id":10}}}"#;
+        let (res, log) = run_github_stub_with_opts(
+            "/repos/o/r/pulls/42",
+            same_body,
+            CheckoutOptions {
+                pr_input: "42",
+                bookmark_override: Some("review"),
+                dry_run: false,
+            },
+            "abc1234567",
         );
-        (res, jj.log())
+        res.unwrap();
+        assert!(
+            log.contains(&r#"create_bookmark:review:"abc1234567""#.to_string())
+                && !log
+                    .iter()
+                    .any(|c| c.starts_with("git_update_ref") || c.starts_with("track_bookmark")),
+            "override on open same-repo PR must stay local: {log:?}"
+        );
+
+        // 2. Open same-repo PR whose head branch equals default_branch ("main") falls back to
+        //    local pr-46 without touching refs/remotes/origin/main or tracking.
+        let same_main = r#"{"number":46,"html_url":"https://github.com/o/r/pull/46","title":"Main",
+            "state":"open","merged_at":null,"node_id":"PR_46",
+            "base":{"ref":"main","repo":{"id":10}},"head":{"ref":"main","label":"o:main","sha":"abc1234567","repo":{"id":10}}}"#;
+        let (res, log) = run_github_stub("/repos/o/r/pulls/46", same_main, "46", "abc1234567");
+        res.unwrap();
+        assert!(
+            log.contains(&r#"create_bookmark:pr-46:"abc1234567""#.to_string())
+                && !log
+                    .iter()
+                    .any(|c| c.starts_with("git_update_ref") || c.starts_with("track_bookmark")),
+            "open same-repo PR named main must fall back to local pr-46: {log:?}"
+        );
+
+        // 3. Open same-repo PR with invalid head branch name falls back to local pr-47 without
+        //    remote tracking.
+        let same_invalid = r#"{"number":47,"html_url":"https://github.com/o/r/pull/47","title":"Invalid ref",
+            "state":"open","merged_at":null,"node_id":"PR_47",
+            "base":{"ref":"main","repo":{"id":10}},"head":{"ref":"refs/pull/47/head","label":"o:refs/pull/47/head","sha":"abc1234567","repo":{"id":10}}}"#;
+        let (res, log) = run_github_stub("/repos/o/r/pulls/47", same_invalid, "47", "abc1234567");
+        res.unwrap();
+        assert!(
+            log.contains(&r#"create_bookmark:pr-47:"abc1234567""#.to_string())
+                && !log
+                    .iter()
+                    .any(|c| c.starts_with("git_update_ref") || c.starts_with("track_bookmark")),
+            "open same-repo PR with invalid head ref must fall back to local pr-47: {log:?}"
+        );
     }
 
     #[test]
@@ -565,13 +658,31 @@ mod tests {
 
     #[test]
     fn missing_and_mismatched_head_sha_are_refused_before_bookmark_or_wc_changes() {
-        let missing_sha = r#"{"number":42,"html_url":"https://github.com/o/r/pull/42","title":"No SHA",
+        for bad_sha in ["", "abcdef", "abc123g", "abc1234;rm"] {
+            let body = format!(
+                r#"{{"number":42,"html_url":"https://github.com/o/r/pull/42","title":"Bad SHA",
+                "state":"open","merged_at":null,"node_id":"PR_42",
+                "base":{{"ref":"main","repo":{{"id":10}}}},"head":{{"ref":"feat","label":"o:feat","sha":"{bad_sha}","repo":{{"id":10}}}}}}"#
+            );
+            let (res, log) = run_github_stub("/repos/o/r/pulls/42", &body, "42", "abc1234567");
+            let err = res.unwrap_err();
+            assert!(
+                err.to_string().contains("head commit SHA"),
+                "bad sha {bad_sha:?}: {err}"
+            );
+            assert!(
+                log.is_empty(),
+                "must refuse bad sha {bad_sha:?} before fetch: {log:?}"
+            );
+        }
+
+        // Exact 7-char hex boundary is accepted.
+        let min_valid_sha = r#"{"number":42,"html_url":"https://github.com/o/r/pull/42","title":"7-char SHA",
             "state":"open","merged_at":null,"node_id":"PR_42",
-            "base":{"ref":"main","repo":{"id":10}},"head":{"ref":"feat","label":"o:feat","sha":"","repo":{"id":10}}}"#;
-        let (res, log) = run_github_stub("/repos/o/r/pulls/42", missing_sha, "42", "abc1234567");
-        let err = res.unwrap_err();
-        assert!(err.to_string().contains("head commit SHA"), "{err}");
-        assert!(log.is_empty(), "must refuse before fetch: {log:?}");
+            "base":{"ref":"main","repo":{"id":10}},"head":{"ref":"feat","label":"o:feat","sha":"abcdef0","repo":{"id":10}}}"#;
+        let (res, _log) =
+            run_github_stub("/repos/o/r/pulls/42", min_valid_sha, "42", "abcdef012345");
+        res.unwrap();
 
         let same_body = r#"{"number":42,"html_url":"https://github.com/o/r/pull/42","title":"Mismatch",
             "state":"open","merged_at":null,"node_id":"PR_42",
@@ -651,14 +762,18 @@ mod tests {
             PaginationStyle::LinkHeader,
         ));
         let jj = RecordingStubJj::new("deadbeef1234");
+        let repo_info = RepoInfo {
+            owner: "o".to_string(),
+            repo: "r".to_string(),
+        };
         run_with_forge(
             &jj,
             &forge,
-            ForgeKind::GitLab,
-            "origin",
-            &RepoInfo {
-                owner: "o".to_string(),
-                repo: "r".to_string(),
+            &RemoteTarget {
+                forge_kind: ForgeKind::GitLab,
+                remote_name: "origin",
+                remote_host: Some("gitlab.com"),
+                repo_info: &repo_info,
             },
             CheckoutOptions {
                 pr_input: "16",
@@ -692,14 +807,18 @@ mod tests {
             PaginationStyle::PageNumber { limit: 50 },
         ));
         let jj = RecordingStubJj::new("cafebabe1234");
+        let repo_info = RepoInfo {
+            owner: "o".to_string(),
+            repo: "r".to_string(),
+        };
         run_with_forge(
             &jj,
             &forge,
-            ForgeKind::Forgejo,
-            "origin",
-            &RepoInfo {
-                owner: "o".to_string(),
-                repo: "r".to_string(),
+            &RemoteTarget {
+                forge_kind: ForgeKind::Forgejo,
+                remote_name: "origin",
+                remote_host: Some("codeberg.org"),
+                repo_info: &repo_info,
             },
             CheckoutOptions {
                 pr_input: "17",
@@ -716,6 +835,15 @@ mod tests {
                 .contains(&r#"create_bookmark:pr-17:"cafebabe1234""#.to_string()),
             "Forgejo deleted fork must use local pr-17: {:?}",
             jj.log()
+        );
+    }
+
+    #[test]
+    fn sanitize_terminal_text_strips_control_chars_and_preserves_normal_text() {
+        assert_eq!(sanitize_terminal_text("Fix #42: auth"), "Fix #42: auth");
+        assert_eq!(
+            sanitize_terminal_text("bad\x1b[31mtitle\r\n\x07"),
+            "bad[31mtitle"
         );
     }
 }
