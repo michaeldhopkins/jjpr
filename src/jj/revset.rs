@@ -152,6 +152,13 @@ pub fn remote_bookmark_target(name: &str, remote: &str) -> String {
     )
 }
 
+/// Legacy `exact:<name>@<remote>` pattern for `jj bookmark track` on jj 0.36
+/// (before `--remote` existed). 0.36 parses `split_once(':')` then
+/// `rsplit_once('@')` without revset quote unescaping.
+pub fn exact_remote_bookmark_legacy(name: &str, remote: &str) -> String {
+    format!("exact:{name}@{remote}")
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;

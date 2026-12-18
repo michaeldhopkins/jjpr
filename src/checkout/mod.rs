@@ -1,0 +1,685 @@
+//! `jjpr checkout <PR>`: fetch a PR/MR head through the forge and check it out
+//! as a jj bookmark, including PRs from forks.
+
+pub mod bookmark;
+pub mod pr_ref;
+
+use std::path::Path;
+
+use anyhow::Result;
+
+use crate::config;
+use crate::connect::{ResolvedForge, find_remote_host, find_repo_root, resolve_forge};
+use crate::forge::types::{PullRequest, RepoInfo};
+use crate::forge::{Forge, ForgeKind, is_open};
+use crate::jj::{Jj, JjRunner, revset};
+
+use bookmark::{
+    BookmarkAction, BookmarkChoice, CheckoutContext, choose_bookmark_name, commits_match,
+    is_valid_bookmark_name,
+};
+use pr_ref::{
+    PrOrigin, PrRef, classify_pr_origin, find_matching_remote, parse_pr_ref, pr_head_refspec,
+    verify_url_matches_remote,
+};
+
+const TEMP_REMOTE: &str = "jjpr-checkout";
+
+pub const LONG_ABOUT: &str = "\
+Check out a pull request by number or URL, including PRs from forks.
+
+Fetches the PR head directly through the forge (`refs/pull/<N>/head` on \
+GitHub and Forgejo, `refs/merge-requests/<N>/head` on GitLab) and creates \
+a jj bookmark for it, then moves your working copy onto a new change on \
+that bookmark.
+
+For open same-repo PRs, the bookmark tracks `<branch>@<remote>`. For fork \
+PRs (`pr-<N>`) or closed/merged PRs, a local bookmark is created so subsequent \
+`jj git fetch` runs do not prune it.
+
+Examples:
+    jjpr checkout 42
+    jjpr checkout https://github.com/owner/repo/pull/42
+    jjpr checkout 42 --bookmark review-42";
+
+/// CLI options for `jjpr checkout`.
+pub struct CliCheckoutOptions<'a> {
+    pub pr_input: &'a str,
+    pub bookmark_override: Option<&'a str>,
+    pub preferred_remote: Option<&'a str>,
+    pub dry_run: bool,
+    pub no_fetch: bool,
+}
+
+/// Options for [`run_with_forge`], after remote and forge resolution.
+pub struct CheckoutOptions<'a> {
+    pub pr_input: &'a str,
+    pub bookmark_override: Option<&'a str>,
+    pub dry_run: bool,
+}
+
+/// Entry point called from `main`. Parses `<PR>` at the boundary before
+/// touching the repository or network.
+pub fn run(opts: CliCheckoutOptions<'_>) -> Result<()> {
+    let pr_ref = parse_pr_ref(opts.pr_input)?;
+    if opts.no_fetch {
+        anyhow::bail!(
+            "--no-fetch is not supported with `jjpr checkout` \
+             (fetching the PR head from the remote is required)."
+        );
+    }
+
+    let repo_path = find_repo_root()?;
+    let jj = JjRunner::new(repo_path.clone())?;
+    let cfg = config::load_config_with_repo(Some(&repo_path))?;
+    let remotes = jj.get_git_remotes()?;
+
+    let matched_remote = match (&pr_ref, opts.preferred_remote) {
+        (PrRef::Url(url), None) => find_matching_remote(url, &remotes, cfg.forge)?,
+        _ => None,
+    };
+    let preferred = opts.preferred_remote.or(matched_remote.as_deref());
+    let ResolvedForge {
+        forge,
+        kind,
+        remote_name,
+        repo_info,
+    } = resolve_forge(&remotes, &cfg, preferred)?;
+
+    if let PrRef::Url(url) = &pr_ref {
+        let host = find_remote_host(&remotes, &remote_name);
+        verify_url_matches_remote(url, &remote_name, kind, host, &repo_info)?;
+    }
+
+    run_with_forge(
+        &jj,
+        forge.as_ref(),
+        kind,
+        &remote_name,
+        &repo_info,
+        CheckoutOptions {
+            pr_input: opts.pr_input,
+            bookmark_override: opts.bookmark_override,
+            dry_run: opts.dry_run,
+        },
+    )
+}
+
+/// Execute `checkout` using an already-resolved [`Jj`] and [`Forge`].
+pub fn run_with_forge(
+    jj: &dyn Jj,
+    forge: &dyn Forge,
+    forge_kind: ForgeKind,
+    remote_name: &str,
+    repo_info: &RepoInfo,
+    opts: CheckoutOptions<'_>,
+) -> Result<()> {
+    let pr_ref = parse_pr_ref(opts.pr_input)?;
+    if let PrRef::Url(url) = &pr_ref {
+        verify_url_matches_remote(url, remote_name, forge_kind, None, repo_info)?;
+    }
+    let number = pr_ref.number();
+    let (pr, state) = forge.get_pr(&repo_info.owner, &repo_info.repo, number)?;
+    let head_sha = require_pr_head_sha(&pr, forge_kind)?;
+    let origin = classify_pr_origin(&pr);
+    if origin == PrOrigin::Unknown {
+        anyhow::bail!(
+            "{} {} does not expose both head and base repository IDs (for example, from a \
+             deleted fork); cannot verify whether it is a same-repo or fork {}",
+            forge_kind.request_abbreviation(),
+            forge_kind.format_ref(pr.number),
+            forge_kind.request_noun(),
+        );
+    }
+
+    let default_branch = jj.get_default_branch()?;
+    let inventory = jj.checkout_bookmark_inventory()?;
+
+    let src_ref = pr_head_refspec(forge_kind, pr.number);
+    let pr_open = is_open(&state);
+    let ctx = CheckoutContext {
+        pr: &pr,
+        origin,
+        is_open: pr_open,
+        remote_name,
+        default_branch: &default_branch,
+    };
+    let choice = choose_bookmark_name(opts.bookmark_override, &ctx, &inventory, head_sha)?;
+    let track_remote = origin == PrOrigin::SameRepo
+        && pr_open
+        && opts.bookmark_override.is_none()
+        && is_valid_bookmark_name(&pr.head.ref_name)
+        && choice.name == pr.head.ref_name;
+
+    if opts.dry_run {
+        print_dry_run(
+            forge_kind,
+            &pr,
+            remote_name,
+            &src_ref,
+            &choice,
+            track_remote,
+        );
+        return Ok(());
+    }
+
+    let git_dir = jj.git_root()?;
+    let final_name = if track_remote {
+        checkout_tracked(jj, &git_dir, remote_name, &src_ref, &choice, head_sha)?
+    } else {
+        checkout_via_temp_ref(
+            jj,
+            &git_dir,
+            remote_name,
+            &src_ref,
+            pr.number,
+            &choice,
+            head_sha,
+        )?
+    };
+
+    jj.new_working_copy(&revset::symbol(&final_name))?;
+    print_summary(forge_kind, &pr, &final_name, track_remote, remote_name);
+    Ok(())
+}
+
+fn require_pr_head_sha(pr: &PullRequest, kind: ForgeKind) -> Result<&str> {
+    let sha = pr.head.sha.trim();
+    if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!(
+            "{} {} has no usable head commit SHA; refusing to check out an unverified commit",
+            kind.request_abbreviation(),
+            kind.format_ref(pr.number)
+        );
+    }
+    Ok(sha)
+}
+
+/// Verify that the imported commit at `target_revset` matches the forge's
+/// `expected_sha`. Single check shared across all forges and both checkout paths.
+fn verify_fetched_commit(
+    jj: &dyn Jj,
+    target_revset: &str,
+    expected_sha: &str,
+    remote_name: &str,
+    src_ref: &str,
+) -> Result<String> {
+    let commit_id = jj.resolve_revision(target_revset)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "fetched {src_ref} from '{remote_name}', but jj could not resolve the imported commit"
+        )
+    })?;
+    if !commits_match(&commit_id, expected_sha) {
+        anyhow::bail!(
+            "fetched commit '{commit_id}' for {src_ref} from '{remote_name}' does not match \
+             forge head SHA '{expected_sha}'"
+        );
+    }
+    Ok(commit_id)
+}
+
+fn checkout_tracked(
+    jj: &dyn Jj,
+    git_dir: &Path,
+    remote_name: &str,
+    src_ref: &str,
+    choice: &BookmarkChoice,
+    expected_sha: &str,
+) -> Result<String> {
+    let dst_ref = format!("refs/remotes/{remote_name}/{}", choice.name);
+    jj.git_fetch_ref(git_dir, remote_name, src_ref, &dst_ref)?;
+    jj.git_import()?;
+    let target_revset = revset::remote_bookmark_target(&choice.name, remote_name);
+    verify_fetched_commit(jj, &target_revset, expected_sha, remote_name, src_ref)?;
+    jj.track_bookmark(&choice.name, remote_name)?;
+    Ok(choice.name.clone())
+}
+
+struct TempRefGuard<'a> {
+    jj: &'a dyn Jj,
+    git_dir: &'a Path,
+    ref_name: String,
+    active: bool,
+}
+
+impl<'a> TempRefGuard<'a> {
+    fn cleanup(mut self) -> Result<()> {
+        self.active = false;
+        self.jj.git_delete_ref(self.git_dir, &self.ref_name)?;
+        self.jj.git_import()?;
+        Ok(())
+    }
+}
+
+impl Drop for TempRefGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.jj.git_delete_ref(self.git_dir, &self.ref_name);
+            let _ = self.jj.git_import();
+        }
+    }
+}
+
+fn checkout_via_temp_ref(
+    jj: &dyn Jj,
+    git_dir: &Path,
+    remote_name: &str,
+    src_ref: &str,
+    pr_number: u64,
+    choice: &BookmarkChoice,
+    expected_sha: &str,
+) -> Result<String> {
+    // Unique per-process temp ref avoids colliding with a user's `pr-<N>`
+    // bookmark even when auto-local-bookmark / auto-track-bookmarks is enabled.
+    let temp_name = format!("tmp-{pr_number}-{}", std::process::id());
+    let temp_ref = format!("refs/remotes/{TEMP_REMOTE}/{temp_name}");
+    jj.git_fetch_ref(git_dir, remote_name, src_ref, &temp_ref)?;
+    let guard = TempRefGuard {
+        jj,
+        git_dir,
+        ref_name: temp_ref,
+        active: true,
+    };
+
+    jj.git_import()?;
+    let target_revset = revset::remote_bookmark_target(&temp_name, TEMP_REMOTE);
+    let commit_id = verify_fetched_commit(jj, &target_revset, expected_sha, remote_name, src_ref)?;
+
+    if choice.action == BookmarkAction::Create {
+        jj.create_bookmark(&choice.name, &revset::symbol(&commit_id))?;
+    }
+    guard.cleanup()?;
+    Ok(choice.name.clone())
+}
+
+fn print_dry_run(
+    kind: ForgeKind,
+    pr: &PullRequest,
+    remote_name: &str,
+    src_ref: &str,
+    choice: &BookmarkChoice,
+    track_remote: bool,
+) {
+    let label = kind.format_ref(pr.number);
+    println!(
+        "Would check out {} ({label}): {}",
+        kind.request_abbreviation(),
+        pr.title
+    );
+    println!("  Would fetch {src_ref} from '{remote_name}'");
+    if track_remote {
+        println!(
+            "  Would set bookmark '{}' tracking branch '{}' on remote '{remote_name}'",
+            choice.name, choice.name
+        );
+    } else {
+        println!("  Would set local bookmark '{}'", choice.name);
+    }
+    println!(
+        "  Would switch working copy to a new change on '{}'",
+        choice.name
+    );
+}
+
+fn print_summary(
+    kind: ForgeKind,
+    pr: &PullRequest,
+    bookmark: &str,
+    track_remote: bool,
+    remote_name: &str,
+) {
+    let label = format!(
+        "{} {}",
+        kind.request_abbreviation(),
+        kind.format_ref(pr.number)
+    );
+    if track_remote {
+        println!("Checked out {label} at bookmark '{bookmark}' (tracking on '{remote_name}')");
+    } else {
+        println!("Checked out {label} at bookmark '{bookmark}'");
+    }
+    if !pr.html_url.is_empty() {
+        println!("  {}", pr.html_url);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::forge::test_server::{StubServer, route};
+    use crate::forge::{
+        AuthScheme, ForgeClient, ForgejoForge, GitHubForge, GitLabForge, PaginationStyle,
+    };
+    use crate::jj::types::{Bookmark, GitRemote, LogEntry};
+
+    struct RecordingStubJj {
+        calls: Mutex<Vec<String>>,
+        local_bookmarks: Vec<Bookmark>,
+        imported_commit: String,
+    }
+
+    impl RecordingStubJj {
+        fn new(imported_commit: &str) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                local_bookmarks: Vec::new(),
+                imported_commit: imported_commit.to_string(),
+            }
+        }
+
+        fn log(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Jj for RecordingStubJj {
+        fn git_fetch(&self) -> Result<()> {
+            Ok(())
+        }
+        fn get_my_bookmarks(&self) -> Result<Vec<Bookmark>> {
+            Ok(self.local_bookmarks.clone())
+        }
+        fn list_all_local_bookmarks(&self) -> Result<Vec<Bookmark>> {
+            Ok(self.local_bookmarks.clone())
+        }
+        fn get_changes_to_commit(&self, _: &str) -> Result<Vec<LogEntry>> {
+            Ok(vec![])
+        }
+        fn get_git_remotes(&self) -> Result<Vec<GitRemote>> {
+            Ok(vec![])
+        }
+        fn get_default_branch(&self) -> Result<String> {
+            Ok("main".to_string())
+        }
+        fn push_bookmark(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn get_working_copy_commit_id(&self) -> Result<String> {
+            Ok("wc".to_string())
+        }
+        fn rebase_onto(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn merge_into(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn resolve_change_id(&self, _: &str) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+        fn is_conflicted(&self, _: &str) -> Result<bool> {
+            Ok(false)
+        }
+        fn git_root(&self) -> Result<PathBuf> {
+            Ok(PathBuf::from("/tmp/repo/.git"))
+        }
+        fn git_fetch_ref(
+            &self,
+            _: &Path,
+            remote: &str,
+            src_ref: &str,
+            dst_ref: &str,
+        ) -> Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("git_fetch_ref:{remote}:{src_ref}:{dst_ref}"));
+            Ok(())
+        }
+        fn git_delete_ref(&self, _: &Path, ref_name: &str) -> Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("git_delete_ref:{ref_name}"));
+            Ok(())
+        }
+        fn git_import(&self) -> Result<()> {
+            self.calls.lock().unwrap().push("git_import".to_string());
+            Ok(())
+        }
+        fn resolve_revision(&self, revset: &str) -> Result<Option<String>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("resolve_revision:{revset}"));
+            Ok(Some(self.imported_commit.clone()))
+        }
+        fn create_bookmark(&self, name: &str, revset: &str) -> Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("create_bookmark:{name}:{revset}"));
+            Ok(())
+        }
+        fn track_bookmark(&self, name: &str, remote: &str) -> Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("track_bookmark:{name}:{remote}"));
+            Ok(())
+        }
+        fn new_working_copy(&self, revset: &str) -> Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("new_working_copy:{revset}"));
+            Ok(())
+        }
+    }
+
+    fn run_github_stub(
+        path: &str,
+        body: &str,
+        pr_input: &str,
+        imported_commit: &str,
+    ) -> (Result<()>, Vec<String>) {
+        let server = StubServer::start(vec![route("GET", path, 200, body)]);
+        let forge = GitHubForge::new(ForgeClient::new(
+            server.base_url(),
+            "tok".to_string(),
+            AuthScheme::Bearer,
+            PaginationStyle::LinkHeader,
+        ));
+        let jj = RecordingStubJj::new(imported_commit);
+        let res = run_with_forge(
+            &jj,
+            &forge,
+            ForgeKind::GitHub,
+            "origin",
+            &RepoInfo {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+            },
+            CheckoutOptions {
+                pr_input,
+                bookmark_override: None,
+                dry_run: false,
+            },
+        );
+        (res, jj.log())
+    }
+
+    #[test]
+    fn github_same_repo_and_fork_follow_expected_git_and_jj_steps() {
+        let same_body = r#"{"number":42,"html_url":"https://github.com/o/r/pull/42","title":"Feat",
+            "state":"open","merged_at":null,"node_id":"PR_42",
+            "base":{"ref":"main","repo":{"id":10}},"head":{"ref":"feat","label":"o:feat","sha":"abc1234567","repo":{"id":10}}}"#;
+        let (res, log) = run_github_stub("/repos/o/r/pulls/42", same_body, "42", "abc1234567");
+        res.unwrap();
+        assert_eq!(
+            log,
+            vec![
+                "git_fetch_ref:origin:refs/pull/42/head:refs/remotes/origin/feat",
+                "git_import",
+                r#"resolve_revision:remote_bookmarks(exact:"feat", exact:"origin")"#,
+                "track_bookmark:feat:origin",
+                r#"new_working_copy:"feat""#,
+            ]
+        );
+
+        let fork_body = r#"{"number":43,"html_url":"https://github.com/o/r/pull/43","title":"Fork",
+            "state":"open","merged_at":null,"node_id":"PR_43",
+            "base":{"ref":"main","repo":{"id":10}},"head":{"ref":"patch","label":"forker:patch","sha":"def5678901","repo":{"id":99}}}"#;
+        let (res, log) = run_github_stub("/repos/o/r/pulls/43", fork_body, "43", "def5678901");
+        res.unwrap();
+        let temp_name = format!("tmp-43-{}", std::process::id());
+        assert_eq!(
+            log,
+            vec![
+                format!(
+                    "git_fetch_ref:origin:refs/pull/43/head:refs/remotes/jjpr-checkout/{temp_name}"
+                ),
+                "git_import".to_string(),
+                format!(
+                    r#"resolve_revision:remote_bookmarks(exact:"{temp_name}", exact:"jjpr-checkout")"#
+                ),
+                r#"create_bookmark:pr-43:"def5678901""#.to_string(),
+                format!("git_delete_ref:refs/remotes/jjpr-checkout/{temp_name}"),
+                "git_import".to_string(),
+                r#"new_working_copy:"pr-43""#.to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_and_mismatched_head_sha_are_refused_before_bookmark_or_wc_changes() {
+        let missing_sha = r#"{"number":42,"html_url":"https://github.com/o/r/pull/42","title":"No SHA",
+            "state":"open","merged_at":null,"node_id":"PR_42",
+            "base":{"ref":"main","repo":{"id":10}},"head":{"ref":"feat","label":"o:feat","sha":"","repo":{"id":10}}}"#;
+        let (res, log) = run_github_stub("/repos/o/r/pulls/42", missing_sha, "42", "abc1234567");
+        let err = res.unwrap_err();
+        assert!(err.to_string().contains("head commit SHA"), "{err}");
+        assert!(log.is_empty(), "must refuse before fetch: {log:?}");
+
+        let same_body = r#"{"number":42,"html_url":"https://github.com/o/r/pull/42","title":"Mismatch",
+            "state":"open","merged_at":null,"node_id":"PR_42",
+            "base":{"ref":"main","repo":{"id":10}},"head":{"ref":"feat","label":"o:feat","sha":"abc1234567","repo":{"id":10}}}"#;
+        let (res, log) = run_github_stub("/repos/o/r/pulls/42", same_body, "42", "deadbeef1234");
+        let err = res.unwrap_err();
+        assert!(err.to_string().contains("abc1234567"), "{err}");
+        assert!(
+            !log.iter()
+                .any(|c| c.starts_with("track_bookmark") || c.starts_with("new_working_copy")),
+            "must not track or move wc on SHA mismatch: {log:?}"
+        );
+
+        let fork_body = r#"{"number":43,"html_url":"https://github.com/o/r/pull/43","title":"Fork mismatch",
+            "state":"open","merged_at":null,"node_id":"PR_43",
+            "base":{"ref":"main","repo":{"id":10}},"head":{"ref":"patch","label":"forker:patch","sha":"abc1234567","repo":{"id":99}}}"#;
+        let (res, log) = run_github_stub("/repos/o/r/pulls/43", fork_body, "43", "deadbeef1234");
+        let err = res.unwrap_err();
+        assert!(err.to_string().contains("abc1234567"), "{err}");
+        assert!(
+            !log.iter()
+                .any(|c| c.starts_with("create_bookmark") || c.starts_with("new_working_copy")),
+            "must not create bookmark or move wc on SHA mismatch: {log:?}"
+        );
+        assert!(
+            log.iter().any(|c| c.starts_with("git_delete_ref")),
+            "must clean up temp ref on SHA mismatch: {log:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_origin_deleted_fork_null_project_and_empty_label_are_refused() {
+        let gh_deleted_fork = r#"{"number":44,"html_url":"https://github.com/o/r/pull/44","title":"Deleted fork",
+            "state":"open","merged_at":null,"node_id":"PR_44",
+            "base":{"ref":"main","repo":{"id":10}},"head":{"ref":"feat","label":"forker:feat","sha":"abc1234567","repo":null}}"#;
+        let (res, log) =
+            run_github_stub("/repos/o/r/pulls/44", gh_deleted_fork, "44", "abc1234567");
+        let err = res.unwrap_err();
+        assert!(
+            log.is_empty(),
+            "deleted fork must refuse before fetch ({err}): {log:?}"
+        );
+
+        let gh_empty_label = r#"{"number":45,"html_url":"https://github.com/o/r/pull/45","title":"Empty label",
+            "state":"open","merged_at":null,"node_id":"PR_45",
+            "base":{"ref":"main"},"head":{"ref":"feat","label":"","sha":"abc1234567"}}"#;
+        let (res, log) = run_github_stub("/repos/o/r/pulls/45", gh_empty_label, "45", "abc1234567");
+        let err = res.unwrap_err();
+        assert!(
+            log.is_empty(),
+            "empty head.label without repo IDs must refuse before fetch ({err}): {log:?}"
+        );
+
+        let gl_null_source = r#"{"iid":16,"web_url":"https://gitlab.com/o/r/-/merge_requests/16",
+            "title":"Deleted fork MR","state":"opened","target_branch":"main","source_branch":"patch",
+            "sha":"deadbeef1234","source_project_id":null,"target_project_id":10}"#;
+        let server = StubServer::start(vec![route(
+            "GET",
+            "/projects/o%2Fr/merge_requests/16",
+            200,
+            gl_null_source,
+        )]);
+        let forge = GitLabForge::new(ForgeClient::new(
+            server.base_url(),
+            "tok".to_string(),
+            AuthScheme::Bearer,
+            PaginationStyle::LinkHeader,
+        ));
+        let jj = RecordingStubJj::new("deadbeef1234");
+        let err = run_with_forge(
+            &jj,
+            &forge,
+            ForgeKind::GitLab,
+            "origin",
+            &RepoInfo {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+            },
+            CheckoutOptions {
+                pr_input: "16",
+                bookmark_override: None,
+                dry_run: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            jj.log().is_empty(),
+            "null source_project_id must refuse before fetch ({err}): {:?}",
+            jj.log()
+        );
+
+        let fj_deleted_fork = r#"{"number":17,"html_url":"https://codeberg.org/o/r/pulls/17",
+            "title":"Deleted Forgejo fork","state":"open","merged":false,
+            "base":{"ref":"main","repo_id":10,"repo":{"id":10}},
+            "head":{"ref":"feat","label":"feat","sha":"cafebabe1234","repo_id":99,"repo":null}}"#;
+        let server = StubServer::start(vec![route(
+            "GET",
+            "/repos/o/r/pulls/17",
+            200,
+            fj_deleted_fork,
+        )]);
+        let forge = ForgejoForge::new(ForgeClient::new(
+            server.base_url(),
+            "tok".to_string(),
+            AuthScheme::Token,
+            PaginationStyle::PageNumber { limit: 50 },
+        ));
+        let jj = RecordingStubJj::new("cafebabe1234");
+        let err = run_with_forge(
+            &jj,
+            &forge,
+            ForgeKind::Forgejo,
+            "origin",
+            &RepoInfo {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+            },
+            CheckoutOptions {
+                pr_input: "17",
+                bookmark_override: None,
+                dry_run: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            jj.log().is_empty(),
+            "Forgejo deleted fork must refuse before fetch ({err}): {:?}",
+            jj.log()
+        );
+    }
+}

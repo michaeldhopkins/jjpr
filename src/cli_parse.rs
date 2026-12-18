@@ -49,10 +49,14 @@ mod tests {
         let text = commands(&Cli::command());
         assert!(text.starts_with("jjpr's commands:\n  submit"), "{text}");
         assert!(
-            text.contains("\n  undo    Take back the last jjpr command"),
+            text.contains("\n  checkout  Check out a pull request by number or URL"),
             "{text}"
         );
-        assert!(text.contains("\n  redo    "), "{text}");
+        assert!(
+            text.contains("\n  undo      Take back the last jjpr command"),
+            "{text}"
+        );
+        assert!(text.contains("\n  redo      "), "{text}");
         assert!(!text.contains("\n  help"), "{text}");
         assert!(text.ends_with("Each has its own --help: jjpr <command> --help"));
     }

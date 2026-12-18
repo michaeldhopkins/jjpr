@@ -1,14 +1,12 @@
 # Declarative quality ratchet manifest.
 lint_roots = ["src", "tests", "fuzz/fuzz_targets"]
-suppressions = 39
+suppressions = 38
 check_baseline_lints = true
 
 [rust_pinned]
 "src/forge/github.rs" = 674
-"src/forge/gitlab.rs" = 433
 "src/forge/http.rs" = 446
-"src/forge/types.rs" = 409
-"src/main.rs" = 1523
+"src/main.rs" = 1436
 "src/merge/execute.rs" = 882
 "src/submit/execute.rs" = 608
 "src/submit/plan.rs" = 726

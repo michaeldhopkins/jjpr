@@ -28,6 +28,10 @@ impl JjVersion {
 /// bookmark") unless `git.push-new-bookmarks` is set, and have no `--allow-new`.
 const PUSH_CREATES_NEW_SINCE: JjVersion = JjVersion::new(0, 38, 0);
 
+/// jj 0.37 added `--remote` to `jj bookmark track` (and 0.38+ deprecated
+/// `<bookmark>@<remote>`). 0.36 only accepts `<bookmark>@<remote>`.
+const TRACK_HAS_REMOTE_FLAG_SINCE: JjVersion = JjVersion::new(0, 37, 0);
+
 /// Parse `jj --version` output: `jj 0.45.1`, or `jj 0.36.0-<hash>` from a release
 /// build. The first whitespace-separated token starting with a digit is the version;
 /// anything after its third number is ignored.
@@ -66,6 +70,12 @@ pub fn push_new_bookmark_args(version: Option<JjVersion>) -> &'static [&'static 
     } else {
         &["--config", "git.push-new-bookmarks=true"]
     }
+}
+
+/// Whether `jj bookmark track` supports `--remote`. False on jj 0.36 and
+/// when the version could not be read.
+pub fn track_uses_remote_flag(version: Option<JjVersion>) -> bool {
+    version.is_some_and(|v| v >= TRACK_HAS_REMOTE_FLAG_SINCE)
 }
 
 #[cfg(test)]
@@ -133,5 +143,13 @@ mod tests {
         let expected = parse_jj_version(&String::from_utf8_lossy(&out.stdout));
         assert!(expected.is_some(), "jj --version is parseable");
         assert_eq!(installed_jj_version(), expected);
+    }
+
+    #[test]
+    fn track_uses_remote_flag_from_0_37() {
+        assert!(!track_uses_remote_flag(Some(JjVersion::new(0, 36, 0))));
+        assert!(!track_uses_remote_flag(None));
+        assert!(track_uses_remote_flag(Some(JjVersion::new(0, 37, 0))));
+        assert!(track_uses_remote_flag(Some(JjVersion::new(0, 45, 1))));
     }
 }

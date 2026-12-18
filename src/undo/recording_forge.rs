@@ -346,6 +346,7 @@ mod tests {
             ref_name: r.into(),
             label: String::new(),
             sha: String::new(),
+            repo_id: None,
         };
         PullRequest {
             number,

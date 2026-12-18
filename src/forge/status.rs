@@ -279,11 +279,13 @@ mod tests {
                 ref_name: "main".to_string(),
                 label: String::new(),
                 sha: String::new(),
+                repo_id: None,
             },
             head: PullRequestRef {
                 ref_name: format!("branch{number}"),
                 label: String::new(),
                 sha: format!("sha{number}"),
+                repo_id: None,
             },
             draft: false,
             node_id: String::new(),

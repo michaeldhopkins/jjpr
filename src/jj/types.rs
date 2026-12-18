@@ -28,6 +28,21 @@ pub struct Bookmark {
     pub is_synced: bool,
 }
 
+/// A local bookmark along with every real remote name associated with it
+/// (either synced on the local commit or tracked elsewhere).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckoutBookmark {
+    pub bookmark: Bookmark,
+    pub remotes: Vec<String>,
+}
+
+/// Local bookmark state read once before `jjpr checkout` touches the repo.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BookmarkInventory {
+    pub bookmarks: Vec<CheckoutBookmark>,
+    pub conflicted: Vec<String>,
+}
+
 /// A group of consecutive changes between two bookmark points (or trunk and a bookmark).
 #[derive(Debug, Clone)]
 pub struct BookmarkSegment {

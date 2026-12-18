@@ -843,15 +843,15 @@ fn checkout_fork_pr_when_second_account_configured() {
     }
 }
 
-fn open_fork_pr_for_test(
+fn push_fork_branch(
     forge_name: &str,
-    driver: &dyn ForgeTestDriver,
+    upstream_url: &str,
     fork_owner: &str,
     token_b: &str,
     branch: &str,
     file: &str,
     title: &str,
-) -> u64 {
+) {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let fork_url = match forge_name {
         "github" => format!("https://github.com/{fork_owner}/{REPO}.git"),
@@ -863,8 +863,6 @@ fn open_fork_pr_for_test(
         "gitlab" => "oauth2",
         _ => fork_owner,
     };
-    let upstream_url = driver.clone_url();
-
     let git = |dir: &std::path::Path, args: &[&str], pass_env: Option<&str>| {
         let mut cmd = std::process::Command::new("git");
         cmd.args([
@@ -890,10 +888,9 @@ fn open_fork_pr_for_test(
             args.first().copied().unwrap_or(""),
             String::from_utf8_lossy(&out.stderr)
         );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
 
-    git(tmp.path(), &["clone", "-q", &upstream_url, "work"], None);
+    git(tmp.path(), &["clone", "-q", upstream_url, "work"], None);
     let work = tmp.path().join("work");
     git(&work, &["checkout", "-q", "-b", branch], None);
     std::fs::write(work.join(file), format!("{file}\n")).expect("write");
@@ -908,6 +905,26 @@ fn open_fork_pr_for_test(
             &format!("HEAD:refs/heads/{branch}"),
         ],
         Some(token_b),
+    );
+}
+
+fn open_fork_pr_for_test(
+    forge_name: &str,
+    driver: &dyn ForgeTestDriver,
+    fork_owner: &str,
+    token_b: &str,
+    branch: &str,
+    file: &str,
+    title: &str,
+) -> u64 {
+    push_fork_branch(
+        forge_name,
+        &driver.clone_url(),
+        fork_owner,
+        token_b,
+        branch,
+        file,
+        title,
     );
 
     let (api_url, auth_header, body) = match forge_name {

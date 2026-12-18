@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use super::types::{Bookmark, GitRemote, LogEntry};
+use super::types::{Bookmark, CheckoutBookmark, GitRemote, LogEntry};
 
 /// Template for `jj bookmark list` that produces line-delimited JSON.
 ///
@@ -98,11 +98,20 @@ fn is_real_remote(remote: &str) -> bool {
 /// because jj could not render their local target: a conflicted bookmark, or one
 /// pointing at a missing commit (typically after a squash merge on the forge).
 pub fn parse_bookmark_output(output: &str) -> Result<(Vec<Bookmark>, Vec<String>)> {
+    let (entries, warnings) = parse_bookmark_inventory(output)?;
+    let bookmarks = entries.into_iter().map(|e| e.bookmark).collect();
+    Ok((bookmarks, warnings))
+}
+
+/// Like [`parse_bookmark_output`], also returning the real remote names
+/// associated with each local bookmark.
+pub fn parse_bookmark_inventory(output: &str) -> Result<(Vec<CheckoutBookmark>, Vec<String>)> {
     let mut locals: Vec<RawBookmark> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut seen_unknown_malformed = false;
-    // Where each bookmark's remote refs point: `None` for one jj could not render.
-    let mut remote_targets: HashMap<String, Vec<Option<String>>> = HashMap::new();
+    // Where each bookmark's remote refs point: `(remote, commit_id)` with `None`
+    // commit_id for one jj could not render.
+    let mut remote_targets: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
 
     for line in output.lines().filter(|l| !l.trim().is_empty()) {
         let (name, remote) = match serde_json::from_str::<RawBookmark>(line) {
@@ -119,7 +128,7 @@ pub fn parse_bookmark_output(output: &str) -> Result<(Vec<Bookmark>, Vec<String>
                     Some(remote) if is_real_remote(remote) => remote_targets
                         .entry(raw.name.clone())
                         .or_default()
-                        .push(Some(raw.commit_id.clone())),
+                        .push((remote.clone(), Some(raw.commit_id.clone()))),
                     Some(_) => {}
                 }
                 continue;
@@ -135,7 +144,7 @@ pub fn parse_bookmark_output(output: &str) -> Result<(Vec<Bookmark>, Vec<String>
         };
         match remote {
             Some(remote) if is_real_remote(&remote) => {
-                remote_targets.entry(name).or_default().push(None);
+                remote_targets.entry(name).or_default().push((remote, None));
             }
             Some(_) => {}
             None if name.is_empty() => seen_unknown_malformed = true,
@@ -155,21 +164,32 @@ pub fn parse_bookmark_output(output: &str) -> Result<(Vec<Bookmark>, Vec<String>
         .into_iter()
         .map(|raw| {
             let elsewhere = remote_targets.get(&raw.name).map_or(&[][..], Vec::as_slice);
-            let here = raw
-                .remote_refs
-                .iter()
-                .any(|(name, remote)| *name == raw.name && is_real_remote(remote));
+            let mut remotes: Vec<String> = elsewhere.iter().map(|(r, _)| r.clone()).collect();
+            let mut here = false;
+            for (name, remote) in &raw.remote_refs {
+                if *name == raw.name && is_real_remote(remote) {
+                    here = true;
+                    if !remotes.contains(remote) {
+                        remotes.push(remote.clone());
+                    }
+                }
+            }
+            remotes.sort();
+            remotes.dedup();
             let has_remote = here || !elsewhere.is_empty();
             let is_synced = has_remote
                 && elsewhere
                     .iter()
-                    .all(|target| target.as_deref() == Some(raw.commit_id.as_str()));
-            Bookmark {
-                name: raw.name,
-                commit_id: raw.commit_id,
-                change_id: raw.change_id,
-                has_remote,
-                is_synced,
+                    .all(|(_, target)| target.as_deref() == Some(raw.commit_id.as_str()));
+            CheckoutBookmark {
+                bookmark: Bookmark {
+                    name: raw.name,
+                    commit_id: raw.commit_id,
+                    change_id: raw.change_id,
+                    has_remote,
+                    is_synced,
+                },
+                remotes,
             }
         })
         .collect();

@@ -96,6 +96,7 @@ impl ModelForge {
             ref_name: r.to_string(),
             label: String::new(),
             sha: String::new(),
+            repo_id: None,
         };
         PullRequest {
             number,

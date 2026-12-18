@@ -25,6 +25,15 @@ owed = [
 ]
 
 [pure]
+"src/checkout/bookmark.rs" = [
+    "choose_bookmark_name_always_returns_valid_non_trunk_name",
+    "fork_pr_without_override_always_uses_pr_number",
+]
+"src/checkout/pr_ref.rs" = [
+    "parse_pr_ref_never_panics_and_numbers_roundtrip",
+    "pr_head_refspec_contains_only_safe_ref_chars",
+    "classify_pr_origin_requires_matching_positive_repo_ids_for_same_repo",
+]
 "src/merge/block_reason.rs" = [
     "every_reason_is_explained_on_one_line",
     "a_native_stack_reason_names_the_merge_command_and_what_it_lands",
@@ -35,7 +44,9 @@ owed = [
 ]
 "src/docs.rs" = []
 "src/forge/comment.rs" = []
+"src/forge/gitlab_parse.rs" = ["parse_mr_only_marks_same_project_when_positive_ids_match"]
 "src/forge/remote.rs" = []
+"src/forge/stack.rs" = ["blocker_for_is_monotonic_along_stack"]
 "src/forge/types.rs" = []
 "src/hints.rs" = []
 "src/identity.rs" = []
@@ -69,6 +80,7 @@ owed = [
 
 [effectful]
 "src/auth.rs" = "queries the forge for the authenticated user and prints auth setup help to stdout"
+"src/checkout/mod.rs" = "fetches PR refs via git and updates jj bookmarks and working copy"
 "src/cli.rs" = "clap CLI argument and subcommand definitions only"
 "src/cli_parse.rs" = "parses process argv and exits the process on invalid subcommands"
 "src/clock.rs" = "converts Unix timestamps to local wall-clock time via libc localtime_r"
@@ -92,6 +104,8 @@ owed = [
 "src/jj/fetch.rs" = "runs jj git fetch subprocesses against remotes"
 "src/jj/mod.rs" = "Jj trait definition and module re-exports"
 "src/jj/runner.rs" = "shells out to the jj binary to read and mutate the repository"
+"src/jj/runner/checkout.rs" = "runs git fetch/update-ref and jj import/bookmark/new subprocesses for checkout"
+"src/jj/runner/exec.rs" = "constructs JjRunner and executes jj subprocesses"
 "src/jj/runner/restore.rs" = "runs jj log and jj op restore subprocesses"
 "src/jj/runner/trunk.rs" = "runs jj config and jj log subprocesses to resolve the trunk branch"
 "src/jj/stale.rs" = "tracks warned stale bookmarks behind a mutex and prints warnings to stderr"

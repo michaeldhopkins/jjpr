@@ -9,6 +9,8 @@ pub mod version;
 pub use runner::JjRunner;
 pub use types::*;
 
+use std::path::{Path, PathBuf};
+
 use anyhow::Result;
 
 /// Trait abstracting jj operations for testability.
@@ -174,4 +176,79 @@ pub trait Jj: Send + Sync {
     /// `jjpr watch` calls this at the top of each poll. Recording for `jjpr
     /// undo` starts a new entry here, so each poll is undone on its own.
     fn checkpoint(&self) {}
+
+    /// Underlying Git directory (`jj git root`), supporting colocated,
+    /// non-colocated, and multi-workspace repos.
+    fn git_root(&self) -> Result<PathBuf> {
+        anyhow::bail!("git_root is not implemented here")
+    }
+
+    /// Fetch `src_ref` from `remote` into `dst_ref` via `git --git-dir <git_dir> fetch`.
+    fn git_fetch_ref(
+        &self,
+        git_dir: &Path,
+        remote: &str,
+        src_ref: &str,
+        dst_ref: &str,
+    ) -> Result<()> {
+        let _ = (git_dir, remote, src_ref, dst_ref);
+        anyhow::bail!("git_fetch_ref is not implemented here")
+    }
+
+    /// Delete a git ref via `git --git-dir <git_dir> update-ref -d <ref_name>`.
+    fn git_delete_ref(&self, git_dir: &Path, ref_name: &str) -> Result<()> {
+        let _ = (git_dir, ref_name);
+        anyhow::bail!("git_delete_ref is not implemented here")
+    }
+
+    /// Import changes made in the underlying Git repo (`jj git import`).
+    fn git_import(&self) -> Result<()> {
+        anyhow::bail!("git_import is not implemented here")
+    }
+
+    /// Every local bookmark in the repo (not scoped to `mine()` or `@`).
+    fn list_all_local_bookmarks(&self) -> Result<Vec<Bookmark>> {
+        self.get_my_bookmarks()
+    }
+
+    /// Local bookmark inventory for `checkout`: usable bookmarks with their
+    /// associated remotes plus conflicted/unreadable bookmark names.
+    fn checkout_bookmark_inventory(&self) -> Result<types::BookmarkInventory> {
+        let bookmarks = self
+            .list_all_local_bookmarks()?
+            .into_iter()
+            .map(|bookmark| types::CheckoutBookmark {
+                bookmark,
+                remotes: Vec::new(),
+            })
+            .collect();
+        Ok(types::BookmarkInventory {
+            bookmarks,
+            conflicted: self.stale_bookmarks(),
+        })
+    }
+
+    /// Resolve a revset to a single commit ID, or `None` if empty.
+    fn resolve_revision(&self, revset: &str) -> Result<Option<String>> {
+        let _ = revset;
+        anyhow::bail!("resolve_revision is not implemented here")
+    }
+
+    /// Create a local bookmark pointing at `revset` (`jj bookmark create <name> -r <revset>`).
+    fn create_bookmark(&self, name: &str, revset: &str) -> Result<()> {
+        let _ = (name, revset);
+        anyhow::bail!("create_bookmark is not implemented here")
+    }
+
+    /// Track a remote bookmark (`jj bookmark track <name> --remote <remote>`).
+    fn track_bookmark(&self, name: &str, remote: &str) -> Result<()> {
+        let _ = (name, remote);
+        anyhow::bail!("track_bookmark is not implemented here")
+    }
+
+    /// Create a new working-copy change on top of `revset` (`jj new <revset>`).
+    fn new_working_copy(&self, revset: &str) -> Result<()> {
+        let _ = revset;
+        anyhow::bail!("new_working_copy is not implemented here")
+    }
 }

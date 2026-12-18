@@ -1,12 +1,13 @@
 //! A [`Jj`] that records each push for `jjpr undo`, and passes everything else
 //! straight through.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
 
 use crate::jj::Jj;
-use crate::jj::types::{Bookmark, GitRemote, LogEntry};
+use crate::jj::types::{Bookmark, BookmarkInventory, GitRemote, LogEntry};
 
 use super::journal::Action;
 use super::recorder::Recorder;
@@ -152,6 +153,42 @@ impl<J: Jj> Jj for RecordingJj<J> {
     fn restore_operation_keeping_working_copy(&self, op_id: &str) -> Result<()> {
         self.recorder
             .around(|| self.inner.restore_operation_keeping_working_copy(op_id))
+    }
+    fn git_root(&self) -> Result<PathBuf> {
+        self.inner.git_root()
+    }
+    fn git_fetch_ref(
+        &self,
+        git_dir: &Path,
+        remote: &str,
+        src_ref: &str,
+        dst_ref: &str,
+    ) -> Result<()> {
+        self.inner.git_fetch_ref(git_dir, remote, src_ref, dst_ref)
+    }
+    fn git_delete_ref(&self, git_dir: &Path, ref_name: &str) -> Result<()> {
+        self.inner.git_delete_ref(git_dir, ref_name)
+    }
+    fn git_import(&self) -> Result<()> {
+        self.inner.git_import()
+    }
+    fn list_all_local_bookmarks(&self) -> Result<Vec<Bookmark>> {
+        self.inner.list_all_local_bookmarks()
+    }
+    fn checkout_bookmark_inventory(&self) -> Result<BookmarkInventory> {
+        self.inner.checkout_bookmark_inventory()
+    }
+    fn resolve_revision(&self, revset: &str) -> Result<Option<String>> {
+        self.inner.resolve_revision(revset)
+    }
+    fn create_bookmark(&self, name: &str, revset: &str) -> Result<()> {
+        self.inner.create_bookmark(name, revset)
+    }
+    fn track_bookmark(&self, name: &str, remote: &str) -> Result<()> {
+        self.inner.track_bookmark(name, remote)
+    }
+    fn new_working_copy(&self, revset: &str) -> Result<()> {
+        self.inner.new_working_copy(revset)
     }
 }
 

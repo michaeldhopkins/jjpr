@@ -297,6 +297,18 @@ Examples:
         #[arg(long, value_name = "MINUTES")]
         timeout: Option<u64>,
     },
+    /// Check out a pull request by number or URL
+    #[command(long_about = crate::checkout::LONG_ABOUT)]
+    Checkout {
+        /// Pull request number or URL
+        pr: String,
+        /// Local bookmark name override (defaults to branch name for same-repo PRs, or `pr-<N>` for forks)
+        #[arg(long)]
+        bookmark: Option<String>,
+        /// Git remote name
+        #[arg(long)]
+        remote: Option<String>,
+    },
     /// Take back the last jjpr command: the local repo and what it changed on the forge
     #[command(after_help = "\
 Examples:

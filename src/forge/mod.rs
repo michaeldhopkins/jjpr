@@ -3,10 +3,12 @@ pub mod comment;
 pub mod forgejo;
 pub mod github;
 pub mod gitlab;
+mod gitlab_parse;
 pub mod http;
 pub mod merged;
 mod pr_ops;
 pub mod remote;
+pub mod stack;
 pub mod status;
 #[cfg(test)]
 pub(crate) mod test_server;
@@ -96,10 +98,13 @@ impl ForgeKind {
 pub fn build_pr_map(prs: Vec<PullRequest>, owner: &str) -> HashMap<String, PullRequest> {
     let owner_prefix = format!("{owner}:");
     prs.into_iter()
-        .filter(|pr| {
-            pr.head.label.is_empty()
-                || !pr.head.label.contains(':')
-                || pr.head.label.starts_with(&owner_prefix)
+        .filter(|pr| match (pr.head.repo_id, pr.base.repo_id) {
+            (Some(h), Some(b)) => h > 0 && h == b,
+            _ => {
+                pr.head.label.is_empty()
+                    || !pr.head.label.contains(':')
+                    || pr.head.label.starts_with(&owner_prefix)
+            }
         })
         .map(|pr| (pr.head.ref_name.clone(), pr))
         .collect()
@@ -374,11 +379,13 @@ mod tests {
                 ref_name: "main".to_string(),
                 label: String::new(),
                 sha: String::new(),
+                repo_id: None,
             },
             head: PullRequestRef {
                 ref_name: ref_name.to_string(),
                 label: label.to_string(),
                 sha: String::new(),
+                repo_id: None,
             },
             draft: false,
             node_id: String::new(),

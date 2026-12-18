@@ -388,7 +388,13 @@ fn violations(relative: &str, toks: &[(usize, Tok)]) -> Vec<String> {
             let mut at = i + 1;
             for _ in 0..names {
                 let want = name_builder(s);
-                if argument(toks, at) != Argument::Built(want.into()) {
+                let ok = match argument(toks, at) {
+                    Argument::Built(b) => {
+                        b == want || (s == "track" && b == "exact_remote_bookmark_legacy")
+                    }
+                    _ => false,
+                };
+                if !ok {
                     found.push(format!(
                         "{relative}:{line}: bookmark name after {s:?} not built by revset::{want}"
                     ));
@@ -605,6 +611,10 @@ fn a_name_slot_needs_its_own_builder() {
     let right_set =
         "fn f(n: &str) { run(&[\"bookmark\", \"set\", &revset::symbol(n), \"-r\", \"@\"]); }";
     assert!(check(right_set).is_empty());
+    let right_track = "fn f(n: &str, r: &str) { run(&[\"bookmark\", \"track\", &revset::exact_remote_bookmark_legacy(n, r)]); }";
+    assert!(check(right_track).is_empty());
+    let wrong_track = "fn f(n: &str) { run(&[\"bookmark\", \"track\", &revset::symbol(n)]); }";
+    assert_eq!(check(wrong_track).len(), 1);
 }
 
 #[test]

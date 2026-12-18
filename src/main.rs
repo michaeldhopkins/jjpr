@@ -12,9 +12,9 @@ use std::io::IsTerminal;
 
 use anyhow::Result;
 
-use jjpr::cli::{AuthCommands, Commands, ConfigCommands};
+use jjpr::cli::{Commands, ConfigCommands};
 use jjpr::config;
-use jjpr::connect::{ResolvedForge, build_forge, find_remote_host, find_repo_root, resolve_forge};
+use jjpr::connect::{ResolvedForge, find_repo_root, resolve_forge};
 use jjpr::forge::remote;
 use jjpr::forge::status as forge_status;
 use jjpr::forge::types::{MergeMethod, PullRequest, RepoInfo};
@@ -30,7 +30,6 @@ use jjpr::undo::{Direction, Options, RecordingForge, RecordingJj};
 
 use merge_report::{print_local_warnings, print_merge_summary, print_watch_summary};
 
-#[allow(clippy::too_many_lines)]
 fn main() -> Result<()> {
     let cli = jjpr::cli_parse::parse();
     jjpr::verbose::set_enabled(cli.diagnostics.verbose);
@@ -45,9 +44,6 @@ fn main() -> Result<()> {
             ready,
             base,
         }) => {
-            // CLI `conflicts_with` makes (draft, ready) = (true, true)
-            // unreachable, so the three plan::DraftMode states cover
-            // every input combination.
             let draft_mode = match (draft, ready) {
                 (true, _) => plan::DraftMode::NewAsDraft,
                 (_, true) => plan::DraftMode::MarkExistingReady,
@@ -67,119 +63,122 @@ fn main() -> Result<()> {
         Some(Commands::Status { bookmark, all }) => {
             cmd_stack_overview(bookmark.as_deref(), all, cli.no_fetch)
         }
-        Some(Commands::Merge {
+        Some(Commands::Merge { .. }) => dispatch_merge(cli),
+        Some(Commands::Watch { .. }) => dispatch_watch(cli),
+        Some(Commands::Checkout {
+            pr,
             bookmark,
-            merge_method,
-            required_approvals,
-            no_ci_check,
             remote,
-            base,
-            reconcile_strategy,
-            watch,
-            timeout,
-            ready,
-        }) => {
-            let ci_override = if no_ci_check { Some(false) } else { None };
-            cmd_merge(
-                MergeArgs {
-                    bookmark: bookmark.as_deref(),
-                    merge_method,
-                    required_approvals,
-                    ci_pass_override: ci_override,
-                    preferred_remote: remote.as_deref(),
-                    base_override: base.as_deref(),
-                    reconcile_strategy,
-                    watch,
-                    timeout,
-                    ready,
-                },
-                cli.dry_run,
-                cli.no_fetch,
-            )
-        }
-        Some(Commands::Watch {
-            bookmark,
-            reviewer,
-            reviewer_scope,
-            ready,
-            remote,
-            base,
-            merge_method,
-            required_approvals,
-            no_ci_check,
-            reconcile_strategy,
-            timeout,
-        }) => {
-            // --dry-run is a top-level flag; watch is an infinite loop
-            // with long-running side effects, so dry-running it has no
-            // sensible meaning. Reject explicitly rather than silently
-            // ignoring.
-            if cli.dry_run {
-                anyhow::bail!(
-                    "--dry-run is not supported with `jjpr watch` (the loop \
-                     is always live). Use `jjpr submit --dry-run` for a \
-                     one-shot preview."
-                );
-            }
-            let ci_override = if no_ci_check { Some(false) } else { None };
-            cmd_watch(WatchArgs {
-                bookmark: bookmark.as_deref(),
-                preferred_remote: remote.as_deref(),
-                base_override: base.as_deref(),
-                merge_method,
-                required_approvals,
-                ci_pass_override: ci_override,
-                reconcile_strategy,
-                timeout,
-                no_fetch: cli.no_fetch,
-                reviewers: &reviewer,
-                reviewer_scope,
-                ready,
-            })
-        }
+        }) => jjpr::checkout::run(jjpr::checkout::CliCheckoutOptions {
+            pr_input: &pr,
+            bookmark_override: bookmark.as_deref(),
+            preferred_remote: remote.as_deref(),
+            dry_run: cli.dry_run,
+            no_fetch: cli.no_fetch,
+        }),
         Some(Commands::Undo { force, list }) => {
             jjpr::undo::command(Options::new(Direction::Undo, force, cli.dry_run), list)
         }
         Some(Commands::Redo { force }) => {
             jjpr::undo::command(Options::new(Direction::Redo, force, cli.dry_run), false)
         }
-        Some(Commands::Auth { command }) => match command {
-            AuthCommands::Test { remote } => {
-                let detected = detect_forge_for_cwd(remote.as_deref())?;
-                print_forge_detection(&detected);
-                let forge = build_forge(
-                    detected.kind,
-                    detected.host.as_deref(),
-                    detected.token,
-                    detected.token_env_var.as_deref(),
-                )?;
-                jjpr::auth::test_auth(forge.as_ref())
-            }
-            AuthCommands::Setup { remote } => {
-                // Deliberately still falls back rather than propagating: `setup`
-                // is what you run BEFORE the repo is configured, so failing to
-                // detect a forge is an expected state here, not an error.
-                match detect_forge_for_cwd(remote.as_deref()) {
-                    Ok(detected) => {
-                        print_forge_detection(&detected);
-                        jjpr::auth::print_auth_help(detected.kind);
-                    }
-                    Err(_) => jjpr::auth::print_auth_help_all(),
-                }
-                Ok(())
-            }
-        },
-        Some(Commands::Config { command }) => match command {
-            ConfigCommands::Init { repo } => {
-                if repo {
-                    cmd_config_init_repo()
-                } else {
-                    cmd_config_init()
-                }
-            }
-        },
+        Some(Commands::Auth { command }) => jjpr::auth::run(command),
+        Some(Commands::Config { command }) => run_config(command),
         None => cmd_stack_overview(None, false, cli.no_fetch),
     }
+}
+
+fn dispatch_merge(cli: jjpr::cli::Cli) -> Result<()> {
+    let Some(Commands::Merge {
+        bookmark,
+        merge_method,
+        required_approvals,
+        no_ci_check,
+        remote,
+        base,
+        reconcile_strategy,
+        watch,
+        timeout,
+        ready,
+    }) = cli.command
+    else {
+        return Ok(());
+    };
+    let ci_override = if no_ci_check { Some(false) } else { None };
+    cmd_merge(
+        MergeArgs {
+            bookmark: bookmark.as_deref(),
+            merge_method,
+            required_approvals,
+            ci_pass_override: ci_override,
+            preferred_remote: remote.as_deref(),
+            base_override: base.as_deref(),
+            reconcile_strategy,
+            watch,
+            timeout,
+            ready,
+        },
+        cli.dry_run,
+        cli.no_fetch,
+    )
+}
+
+fn dispatch_watch(cli: jjpr::cli::Cli) -> Result<()> {
+    let Some(Commands::Watch {
+        bookmark,
+        reviewer,
+        reviewer_scope,
+        ready,
+        remote,
+        base,
+        merge_method,
+        required_approvals,
+        no_ci_check,
+        reconcile_strategy,
+        timeout,
+    }) = cli.command
+    else {
+        return Ok(());
+    };
+    // --dry-run is a top-level flag; watch is an infinite loop with long-running
+    // side effects, so dry-running it has no sensible meaning.
+    if cli.dry_run {
+        anyhow::bail!(
+            "--dry-run is not supported with `jjpr watch` (the loop \
+             is always live). Use `jjpr submit --dry-run` for a \
+             one-shot preview."
+        );
+    }
+    let ci_override = if no_ci_check { Some(false) } else { None };
+    cmd_watch(WatchArgs {
+        bookmark: bookmark.as_deref(),
+        preferred_remote: remote.as_deref(),
+        base_override: base.as_deref(),
+        merge_method,
+        required_approvals,
+        ci_pass_override: ci_override,
+        reconcile_strategy,
+        timeout,
+        no_fetch: cli.no_fetch,
+        reviewers: &reviewer,
+        reviewer_scope,
+        ready,
+    })
+}
+
+fn run_config(command: ConfigCommands) -> Result<()> {
+    let ConfigCommands::Init { repo } = command;
+    if repo {
+        let repo_path = find_repo_root()?;
+        let path = config::write_repo_config(&repo_path)?;
+        println!("Created repo config at {}", path.display());
+        println!("Edit it to set forge type and token configuration.");
+    } else {
+        let path = config::write_default_config()?;
+        println!("Created default config at {}", path.display());
+        println!("Edit it to customize merge behavior.");
+    }
+    Ok(())
 }
 
 /// Shared setup result used by submit, merge, and watch commands.
@@ -1435,92 +1434,6 @@ fn watch_poll_interval() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
-fn cmd_config_init() -> Result<()> {
-    let path = config::write_default_config()?;
-    println!("Created default config at {}", path.display());
-    println!("Edit it to customize merge behavior.");
-    Ok(())
-}
-
-fn cmd_config_init_repo() -> Result<()> {
-    let repo_path = find_repo_root()?;
-    let path = config::write_repo_config(&repo_path)?;
-    println!("Created repo config at {}", path.display());
-    println!("Edit it to set forge type and token configuration.");
-    Ok(())
-}
-
-fn print_forge_detection(detected: &DetectedForge) {
-    let source = match &detected.source {
-        ForgeSource::Config => "from config".to_string(),
-        ForgeSource::Remote(name) => format!("from remote '{name}'"),
-    };
-    println!("Detected forge: {} ({source})", detected.kind);
-}
-
-struct DetectedForge {
-    kind: ForgeKind,
-    host: Option<String>,
-    token: Option<String>,
-    /// The env var name used to resolve the token (for error messages)
-    token_env_var: Option<String>,
-    source: ForgeSource,
-}
-
-enum ForgeSource {
-    Config,
-    Remote(String),
-}
-
-/// Best-effort forge detection for auth commands.
-/// Checks repo-local config first; falls back to auto-detection from remotes.
-/// Resolve which forge the current directory talks to.
-///
-/// Returns the underlying error rather than `Option`, because every step here
-/// can fail for a different and individually actionable reason — not a jj repo,
-/// unreadable config, jj itself failing, no supported remote, or more than one.
-/// Collapsing them with `.ok()?` meant `auth test` reported "could not detect
-/// forge" for all five. That was worst for the ambiguous case, where it claimed
-/// there was NO supported remote when the problem was two of them, and jjpr's
-/// own forge errors send you to `auth test` — so the diagnostic of last resort
-/// was the one that misled.
-fn detect_forge_for_cwd(preferred_remote: Option<&str>) -> Result<DetectedForge> {
-    let repo_path = find_repo_root()?;
-    let cfg = config::load_config_with_repo(Some(&repo_path))?;
-    let jj = JjRunner::new(repo_path)?;
-    let remotes = jj.get_git_remotes()?;
-
-    if let Some(kind) = cfg.forge {
-        // Config pins the forge, so the host is a nicety: a repo can legitimately
-        // have no matching remote here and still be configured correctly.
-        let host = remote::pick_remote(&remotes, preferred_remote)
-            .ok()
-            .and_then(|r| remote::extract_host(&r.url).map(|s| s.to_string()));
-        let env_var = cfg
-            .forge_token_env
-            .as_deref()
-            .unwrap_or(kind.token_env_var());
-        let token = std::env::var(env_var).ok();
-        return Ok(DetectedForge {
-            kind,
-            host,
-            token,
-            token_env_var: Some(env_var.to_string()),
-            source: ForgeSource::Config,
-        });
-    }
-
-    let (remote_name, kind, _) = remote::resolve_remote(&remotes, preferred_remote)?;
-    let host = find_remote_host(&remotes, &remote_name).map(|s| s.to_string());
-    Ok(DetectedForge {
-        kind,
-        host,
-        token: None,
-        token_env_var: None,
-        source: ForgeSource::Remote(remote_name),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::merge_report::{blocked_follow_up, native_stack_advice};
@@ -1756,6 +1669,7 @@ mod tests {
             ref_name: String::new(),
             label: String::new(),
             sha: String::new(),
+            repo_id: None,
         };
         PullRequest {
             number: 15138,
@@ -1998,6 +1912,7 @@ mod tests {
             ref_name: "my-branch".to_string(),
             label: String::new(),
             sha: "abc123".to_string(),
+            repo_id: None,
         };
         assert_eq!(pr.checks_ref(), "abc123");
         pr.head.sha = String::new();

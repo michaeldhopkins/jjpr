@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod checkout;
 pub mod cli;
 pub mod cli_parse;
 pub mod clock;

@@ -388,11 +388,13 @@ mod tests {
                 ref_name: "main".to_string(),
                 label: String::new(),
                 sha: String::new(),
+                repo_id: None,
             },
             head: PullRequestRef {
                 ref_name: name.to_string(),
                 label: String::new(),
                 sha: format!("sha_{name}"),
+                repo_id: None,
             },
             draft: false,
             node_id: String::new(),
@@ -857,6 +859,7 @@ mod tests {
                     ref_name: "main".to_string(),
                     label: String::new(),
                     sha: String::new(),
+                    repo_id: None,
                 }),
             });
             self

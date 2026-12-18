@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 
+pub(super) use super::gitlab_parse::parse_mr;
 use super::http::ForgeClient;
 use super::types::{
-    ChecksStatus, IssueComment, MergeMethod, PrMergeability, PrState, PullRequest, PullRequestRef,
-    ReviewSummary,
+    ChecksStatus, IssueComment, MergeMethod, PrMergeability, PrState, PullRequest, ReviewSummary,
 };
 use super::{Forge, pr_ops};
 
@@ -54,63 +54,6 @@ impl GitLabForge {
 
         anyhow::bail!("could not find note {comment_id} on any MR in project")
     }
-}
-
-/// Parse a single GitLab MR JSON value into our `PullRequest` type.
-pub(super) fn parse_mr(mr: &serde_json::Value) -> Result<PullRequest> {
-    let iid = mr["iid"]
-        .as_u64()
-        .ok_or_else(|| anyhow::anyhow!("MR missing iid"))?;
-
-    let source_project_id = mr["source_project_id"].as_u64().unwrap_or(0);
-    let target_project_id = mr["target_project_id"].as_u64().unwrap_or(0);
-
-    // Normalize fork detection into the head.label format build_pr_map expects.
-    // Same-project MRs get an empty label (passes filter).
-    // Cross-project MRs get "namespace:branch" to be filtered out.
-    let head_label = if source_project_id != target_project_id && source_project_id != 0 {
-        let source_ns = mr["source_namespace"]["path"]
-            .as_str()
-            .or_else(|| mr["source_namespace"]["full_path"].as_str())
-            .unwrap_or("fork");
-        let source_branch = mr["source_branch"].as_str().unwrap_or("");
-        format!("{source_ns}:{source_branch}")
-    } else {
-        String::new()
-    };
-
-    Ok(PullRequest {
-        number: iid,
-        html_url: mr["web_url"].as_str().unwrap_or("").to_string(),
-        title: mr["title"].as_str().unwrap_or("").to_string(),
-        body: mr["description"].as_str().map(|s| s.to_string()),
-        base: PullRequestRef {
-            ref_name: mr["target_branch"].as_str().unwrap_or("").to_string(),
-            label: String::new(),
-            sha: mr["diff_refs"]["base_sha"]
-                .as_str()
-                .unwrap_or("")
-                .to_string(),
-        },
-        head: PullRequestRef {
-            ref_name: mr["source_branch"].as_str().unwrap_or("").to_string(),
-            label: head_label,
-            sha: mr["sha"].as_str().unwrap_or("").to_string(),
-        },
-        draft: mr["draft"].as_bool().unwrap_or(false),
-        node_id: String::new(),
-        merged_at: mr["merged_at"].as_str().map(|s| s.to_string()),
-        requested_reviewers: mr["reviewers"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|r| r["username"].as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        author: mr["author"]["username"].as_str().unwrap_or("").to_string(),
-        stack: None,
-    })
 }
 
 /// Parse a GitLab note JSON value into our `IssueComment` type.
@@ -1295,5 +1238,43 @@ mod tests {
         let mergeability = forge.get_pr_mergeability("o", "r", 7).unwrap();
         assert_eq!(mergeability.mergeable, Some(true));
         assert_eq!(mergeability.mergeable_state, "mergeable");
+    }
+
+    #[test]
+    fn parse_mr_prefers_full_path_and_never_leaves_deleted_fork_unlabeled() {
+        let leaf_match: serde_json::Value = serde_json::from_str(
+            r#"{
+                "iid": 20,
+                "web_url": "https://gitlab.com/o/r/-/merge_requests/20",
+                "title": "Leaf collision",
+                "target_branch": "main",
+                "source_branch": "feat",
+                "source_project_id": 99,
+                "target_project_id": 10,
+                "source_namespace": {"path": "o", "full_path": "other-org/o"}
+            }"#,
+        )
+        .unwrap();
+        let pr = parse_mr(&leaf_match).unwrap();
+        assert_eq!(pr.head.label, "other-org/o:feat");
+        assert_eq!(pr.head.repo_id, Some(99));
+        assert_eq!(pr.base.repo_id, Some(10));
+
+        let deleted_fork: serde_json::Value = serde_json::from_str(
+            r#"{
+                "iid": 21,
+                "web_url": "https://gitlab.com/o/r/-/merge_requests/21",
+                "title": "Deleted fork",
+                "target_branch": "main",
+                "source_branch": "feat",
+                "source_project_id": null,
+                "target_project_id": 10
+            }"#,
+        )
+        .unwrap();
+        let pr = parse_mr(&deleted_fork).unwrap();
+        assert_eq!(pr.head.label, "fork:feat");
+        assert_eq!(pr.head.repo_id, None);
+        assert_eq!(pr.base.repo_id, Some(10));
     }
 }

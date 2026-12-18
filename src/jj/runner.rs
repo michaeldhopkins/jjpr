@@ -2,18 +2,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
-use vcs_runner::{
-    jj_available, jj_current_operation_id, jj_divergent_change_ids, jj_op_restore, run_jj_utf8,
-    run_jj_utf8_ignore_wc,
-};
+use vcs_runner::{jj_current_operation_id, jj_divergent_change_ids, jj_op_restore};
 
 use super::Jj;
 use super::fetch::{Checkout, fetch_remotes};
 use super::templates::{self, BOOKMARK_TEMPLATE, LOG_TEMPLATE};
-use super::types::{Bookmark, GitRemote, LogEntry};
+use super::types::{Bookmark, BookmarkInventory, GitRemote, LogEntry};
 use super::{revset, version};
 use crate::verbose;
 
+mod checkout;
+mod exec;
 mod restore;
 mod trunk;
 
@@ -34,85 +33,6 @@ pub struct JjRunner {
     /// Set once the command snapshots the checkout on purpose (submit, merge),
     /// after which its fetch updates the checkout too (see `fetch::Checkout`).
     owns_working_copy: AtomicBool,
-}
-
-impl JjRunner {
-    pub fn new(repo_path: PathBuf) -> Result<Self> {
-        if !jj_available() {
-            anyhow::bail!("jj not found. Install it: https://jj-vcs.github.io/jj/");
-        }
-
-        if !repo_path.join(".jj").is_dir() {
-            anyhow::bail!("{} is not a jj repository", repo_path.display());
-        }
-
-        Ok(Self {
-            repo_path,
-            owned_revset: "mine()".to_string(),
-            warned_stale: Default::default(),
-            fetch_remote: None,
-            owns_working_copy: Default::default(),
-        })
-    }
-
-    /// Make `remote` the one a fetch requires (issue #11). Other remotes are
-    /// still fetched, since trunk can live on one, but a failure on them is a
-    /// warning: a mirror the network cannot reach must not stop a submit.
-    pub fn set_fetch_remote(&mut self, remote: Option<String>) {
-        self.fetch_remote = remote;
-    }
-
-    /// Widen ownership discovery to every identity in `identity` (multiple
-    /// commit emails across machines). Call once, after resolving the forge, and
-    /// before discovery. Left unset, discovery uses `mine()` — the prior
-    /// single-local-email behavior.
-    pub fn set_identity(&mut self, identity: &crate::identity::Identity) {
-        self.owned_revset = identity.owned_revset();
-    }
-
-    /// Run jj **working-copy-agnostically** — never snapshots or moves the
-    /// user's checkout. This is jjpr's default: as a background actor it operates
-    /// on committed, bookmarked state, so it must not perturb a live working
-    /// copy. Returns lossy-decoded stdout, trimmed.
-    fn run_jj(&self, args: &[&str]) -> Result<String> {
-        Ok(verbose::jj_ignoring_wc(args, || {
-            run_jj_utf8_ignore_wc(&self.repo_path, args)
-        })?)
-    }
-
-    /// Run jj **allowing** it to snapshot/update the working copy. Reserved for
-    /// the few operations that intentionally touch `@`: an explicit snapshot, and
-    /// the reconcile rebase/merge when the user is sitting on the affected commit.
-    fn run_jj_touching_wc(&self, args: &[&str]) -> Result<String> {
-        Ok(verbose::jj(args, || run_jj_utf8(&self.repo_path, args))?)
-    }
-
-    /// Run a stack-rewriting op (rebase/merge) working-copy-aware: touch the
-    /// working copy only when `@` is inside `descendants(affected)` — then jj
-    /// moves `@` and carries the user's edits along; otherwise stay agnostic so
-    /// an unrelated checkout is never snapshotted or moved. Falls back to the
-    /// safe (WC-updating) path if we can't tell.
-    fn run_stack_op(&self, affected: &str, args: &[&str]) -> Result<String> {
-        if self.working_copy_in_subtree(affected).unwrap_or(true) {
-            self.run_jj_touching_wc(args)
-        } else {
-            self.run_jj(args)
-        }
-    }
-
-    pub fn repo_path(&self) -> &Path {
-        &self.repo_path
-    }
-
-    /// Whether the working-copy commit (`@`) is within `descendants(source)` —
-    /// i.e. a rebase rooted at `source` would move it, so jj must update the
-    /// working copy. Checked working-copy-agnostically (via `run_jj`) so the
-    /// check itself never snapshots the user's uncommitted edits.
-    fn working_copy_in_subtree(&self, source: &str) -> Result<bool> {
-        let revset = revset::working_copy_under(source);
-        let out = self.run_jj(&["log", "-r", &revset, "--no-graph", "-T", r#""x""#])?;
-        Ok(!out.trim().is_empty())
-    }
 }
 
 impl Jj for JjRunner {
@@ -390,11 +310,59 @@ impl Jj for JjRunner {
     fn restore_operation_keeping_working_copy(&self, op_id: &str) -> Result<()> {
         self.restore_keeping_working_copy(op_id)
     }
+
+    fn git_root(&self) -> Result<PathBuf> {
+        self.do_git_root()
+    }
+
+    fn git_fetch_ref(
+        &self,
+        git_dir: &Path,
+        remote: &str,
+        src_ref: &str,
+        dst_ref: &str,
+    ) -> Result<()> {
+        self.do_git_fetch_ref(git_dir, remote, src_ref, dst_ref)
+    }
+
+    fn git_delete_ref(&self, git_dir: &Path, ref_name: &str) -> Result<()> {
+        self.do_git_delete_ref(git_dir, ref_name)
+    }
+
+    fn git_import(&self) -> Result<()> {
+        self.do_git_import()
+    }
+
+    fn list_all_local_bookmarks(&self) -> Result<Vec<Bookmark>> {
+        self.do_list_all_local_bookmarks()
+    }
+
+    fn checkout_bookmark_inventory(&self) -> Result<BookmarkInventory> {
+        self.do_checkout_bookmark_inventory()
+    }
+
+    fn resolve_revision(&self, revset: &str) -> Result<Option<String>> {
+        self.do_resolve_revision(revset)
+    }
+
+    fn create_bookmark(&self, name: &str, revset: &str) -> Result<()> {
+        self.do_create_bookmark(name, revset)
+    }
+
+    fn track_bookmark(&self, name: &str, remote: &str) -> Result<()> {
+        self.do_track_bookmark(name, remote)
+    }
+
+    fn new_working_copy(&self, revset: &str) -> Result<()> {
+        self.do_new_working_copy(revset)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+
+    use vcs_runner::jj_available;
 
     use super::*;
 
